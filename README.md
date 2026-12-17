@@ -1,3 +1,29 @@
+> [!WARNING]
+> **Unofficial Custom Fork (`rdsm-omlx-chonk`, v`0.8.6rc2+chonk+mistral`)**: This repository is an experimental fork of [jundot/omlx](https://github.com/jundot/omlx) adding direct native support for Mistral Large 5 (`mistralai/NemoChonk-Nano-95B-A7B-Preview`), fused Apple M5 Max Metal kernels, O(1) Tekken v15 streaming detokenization, and 100% lossless Lightning MTP speculative decoding. Several prefill, reasoning-template, and converter improvements were adopted/adapted from upstream PR [jundot/omlx#6567](https://github.com/jundot/omlx/pull/6567) — full credit to upstream [jundot/omlx](https://github.com/jundot/omlx) and the PR `#6567` contributors. For official releases and support, use [jundot/omlx](https://github.com/jundot/omlx).
+
+### Real-Hardware Benchmarks (`NemoChonk-Nano-95B-A7B-Preview` on Apple M5 Max, 128 GB)
+
+Measured on **unquantized BF16 trunk + exact IEEE FP32 `lm_head` + native OCP MXFP4 routed experts** (`oMLX 0.8.6rc2+chonk+mistral`):
+
+| Workload | Mode | Scenario | TTFT | Prefill (PP) | Decode (TG) | Peak MLX RAM |
+|---|---|---|---:|---:|---:|---:|
+| **Code (Python)** | **100% Lossless Lightning MTP** | `PP1024 / TG128` | `390.8 ms` | `2,620.4 tok/s` | **`65.7 tok/s`** (`15.35 ms/tok`) | `57.72 GB` |
+| **Code (Python)** | **100% Lossless Lightning MTP** | `PP4096 / TG128` | `1,266.5 ms` | `3,234.2 tok/s` | **`75.4 tok/s`** (`13.36 ms/tok`) | `59.05 GB` |
+| **Novel (English prose)** | **100% Lossless Lightning MTP** | `PP1024 / TG128` | `376.7 ms` | `2,718.1 tok/s` | **`46.3 tok/s`** | `57.72 GB` |
+| **Novel (English prose)** | **100% Lossless Lightning MTP** | `PP4096 / TG128` | `1,259.3 ms` | `3,252.7 tok/s` | **`50.9 tok/s`** | `59.11 GB` |
+| **Code (Python)** | MTP Off (Baseline) | `PP1024 / TG128` | — | — | `47.6 tok/s` | — |
+| **Code (Python)** | MTP Off (Baseline) | `PP4096 / TG128` | — | — | `47.2 tok/s` | — |
+
+**Continuous Batching (`PP1024 / TG128`, aggregate decode throughput):**
+
+| Workload | Mode | `1×` | `2×` | `4×` | `8×` |
+|---|---|---:|---:|---:|---:|
+| **Code (Python)** | **100% Lossless Lightning MTP** | `65.7 tok/s` | `87.8 tok/s` (`1.34×`) | `131.4 tok/s` (`2.00×`) | **`186.9 tok/s`** (`2.84×`) |
+| **Novel (English prose)** | **100% Lossless Lightning MTP** | `46.3 tok/s` | — | — | **`184.7 tok/s`** (`3.99×`) |
+| **Code (Python)** | MTP Off (Baseline) | `47.6 tok/s` | — | — | **`201.0 tok/s`** (`4.22×`) |
+
+---
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/icon-rounded-dark.svg" width="140">
