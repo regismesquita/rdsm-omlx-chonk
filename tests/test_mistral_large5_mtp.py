@@ -1318,3 +1318,93 @@ def test_converted_8bit_trunk_mxfp4_experts_load_model_and_mtp_lossless(
         set_mtp_active(prev_active)
 
 
+# ---------------------------------------------------------------------------
+# 7. Projection-Free GDP State-Only Rollback (Zero Weight Re-Read + 95B Kernel)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("decay_lb", [None, -0.5])
+@pytest.mark.parametrize("keep", [1, 2, 3])
+def test_projection_free_gdp_rollback_95b_dims_exact_and_zero_proj(
+    decay_lb: Optional[float], keep: int
+) -> None:
+    """Verify projection-free mega-kernel GDP rollback reads zero projection weights and matches exact T=1 steps."""
+    from mlx_lm.models.cache import ArraysCache
+
+    from omlx.patches.mistral_large5.model import MistralGDPAttention
+    from omlx.patches.mistral_large5.mtp import _replay_gdp_state_only
+
+    apply_mistral_large5_patch()
+    assert apply_mlx_lm_mtp_patch()
+    assert getattr(Model.mtp_forward, "_omlx_head_cache_only", False) is True
+
+    # Single small-H layer with exact 95B head dims (Dk=128, Dv=64, R=3, K_conv=4)
+    args = ModelArgs(
+        hidden_size=128,
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        linear_key_head_dim=128,
+        linear_value_head_dim=64,
+        linear_conv_kernel_dim=4,
+        linear_num_householder=3,
+        linear_decay_lower_bound=decay_lb,
+    )
+    attn = MistralGDPAttention(args)
+    attn.set_dtype(mx.bfloat16)
+    mx.eval(attn.parameters())
+
+    mx.random.seed(1234)
+    x_prefill = (mx.random.normal((1, 5, 128)) * 0.1).astype(mx.bfloat16)
+    x_win = (mx.random.normal((1, 4, 128)) * 0.1).astype(mx.bfloat16)
+    mx.eval(x_prefill, x_win)
+
+    # Speculative path: prefill -> verify window (n_confirmed=1) -> projection-free replay(keep)
+    spec_cache = ArraysCache(size=2)
+    _ = attn(x_prefill, mask=None, cache=spec_cache)
+    mx.eval(spec_cache[0], spec_cache[1])
+
+    _ = attn(x_win, mask=None, cache=spec_cache, n_confirmed=1)
+    mx.eval(spec_cache[0], spec_cache[1])
+
+    conv0, ssm0 = spec_cache.rollback_state
+    _, _, _, proj_cap = spec_cache._mtp_draft_stash
+    assert proj_cap is not None
+
+    # Ensure _project_inputs is NOT called during replay!
+    proj_calls = {"n": 0}
+    orig_proj = attn._project_inputs
+
+    def counting_proj(x):
+        proj_calls["n"] += 1
+        return orig_proj(x)
+
+    attn._project_inputs = counting_proj
+    spec_cache[0] = conv0
+    spec_cache[1] = ssm0
+    _replay_gdp_state_only(attn, proj_cap, conv0, ssm0, keep, spec_cache)
+    mx.eval(spec_cache[0], spec_cache[1])
+    assert proj_calls["n"] == 0, "Projection weights were re-read during GDP rollback!"
+
+    # Reference path: prefill -> sequential T=1 steps on x_win[:, :keep]
+    attn._project_inputs = orig_proj
+    ref_cache = ArraysCache(size=2)
+    _ = attn(x_prefill, mask=None, cache=ref_cache)
+    for s in range(keep):
+        _ = attn(x_win[:, s : s + 1, :], mask=None, cache=ref_cache)
+    mx.eval(ref_cache[0], ref_cache[1])
+
+    np.testing.assert_allclose(
+        np.array(spec_cache[0].astype(mx.float32)),
+        np.array(ref_cache[0].astype(mx.float32)),
+        atol=5e-3,
+        rtol=5e-3,
+    )
+    np.testing.assert_allclose(
+        np.array(spec_cache[1]),
+        np.array(ref_cache[1]),
+        atol=5e-3,
+        rtol=5e-3,
+    )
+
+
+

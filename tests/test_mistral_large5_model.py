@@ -1475,3 +1475,172 @@ def test_phase2_nax_sparse_prefill_gdp16_shared_indexer_and_8bit_trunk(tmp_path:
     # Verify 4-way quantized fusion triggered cleanly on both GDP and DSA!
     assert getattr(loaded_q8.layers[0].self_attn, "_fused_in_proj_quant", None) is not None
     assert getattr(loaded_q8.layers[2].self_attn, "_fused_qkv_ik_quant", None) is not None
+
+
+def test_mtp_verify_multi_token_fast_paths_parity():
+    """Verify all T=2..4 MTP verify Metal fast paths match exact references.
+
+    Covers:
+    1. Single-W-load multi-row `bf16_fp32_linear` (M in {2, 3, 4}, exact & unaligned N)
+    2. Multi-token mega-fused GDP kernel (`_get_gdp_mega_mt_kernel`, T in {2, 3, 4}, B in {1, 2},
+       both decay_lower_bound=None and -0.5) vs sequential T=1 decode & CPU FP32 reference
+    3. Deduplicated multi-token OCP MXFP4 `MistralSwitchMLP` (T in {2, 3, 4}, all-unique,
+       partial-overlap, full-overlap, AND synthetic within-token duplicate expert indices,
+       with and without weights) vs `mx.gather_qmm + clamped_relu2` reference
+    4. Compiled `T <= 4` `MistralLatentMoE` router (both `score` and `logit` bias spaces)
+    """
+    from mlx.utils import tree_map as _tm
+    from mlx_lm.models.cache import ArraysCache
+    from omlx.patches.mistral_large5.model import (
+        MistralGDPAttention,
+        MistralLatentMoE,
+        MistralSwitchMLP,
+        bf16_fp32_linear,
+        clamped_relu2,
+    )
+
+    # 1. Single-W-load multi-row bf16_fp32_linear (M = 2, 3, 4)
+    for N, K in [(1280, 3072), (1283, 256)]:
+        w = (mx.random.normal((N, K)) * 0.1).astype(mx.bfloat16)
+        mx.eval(w)
+        for M in (2, 3, 4):
+            x = (mx.random.normal((1, M, K)) * 0.25).astype(mx.bfloat16)
+            mx.eval(x)
+            got = bf16_fp32_linear(x, w)
+            with mx.stream(mx.cpu):
+                ref = mx.matmul(x.astype(mx.float32), w.astype(mx.float32).T)
+            mx.eval(got, ref)
+            assert got.dtype == mx.float32
+            assert got.shape == (1, M, N)
+            err = float(mx.max(mx.abs(got - ref)).item())
+            assert err < 1e-4, f"multi-row bf16_fp32_linear M={M} N={N} err={err}"
+
+    # 2. Multi-token mega-fused GDP kernel (T = 2, 3, 4; B = 1, 2; decay_lb = None, -0.5)
+    for lb in (None, -0.5):
+        args_gdp = ModelArgs(
+            hidden_size=256,
+            linear_num_key_heads=4,
+            linear_num_value_heads=4,
+            linear_key_head_dim=128,
+            linear_value_head_dim=64,
+            linear_conv_kernel_dim=4,
+            linear_num_householder=3,
+            linear_decay_lower_bound=lb,
+        )
+        gdp = MistralGDPAttention(args_gdp)
+        gdp.update(_tm(lambda a: a.astype(mx.bfloat16), gdp.parameters()))
+        gdp.A_log = mx.random.normal((4,)) * 0.2
+        gdp.dt_bias = mx.random.normal((4,)) * 0.2
+        mx.eval(gdp.parameters())
+
+        for B, T in [(1, 2), (1, 3), (1, 4), (2, 4)]:
+            x = (mx.random.normal((B, T, 256)) * 0.2).astype(mx.bfloat16)
+            cs0 = (mx.random.normal((B, 3, gdp.conv_dim)) * 0.1).astype(mx.bfloat16)
+            ss0 = (mx.random.normal((B, 4, 64, 128)) * 0.1).astype(mx.float32)
+            mx.eval(x, cs0, ss0)
+
+            # Multi-token fused path
+            c_mt = ArraysCache(size=2)
+            c_mt[0] = cs0
+            c_mt[1] = ss0
+            y_mt = gdp(x, cache=c_mt)
+
+            # Sequential T=1 mega-kernel path
+            c_seq = ArraysCache(size=2)
+            c_seq[0] = cs0
+            c_seq[1] = ss0
+            ys_seq = []
+            for t in range(T):
+                ys_seq.append(gdp(x[:, t : t + 1, :], cache=c_seq))
+            y_seq = mx.concatenate(ys_seq, axis=1)
+
+            # CPU reference path
+            c_cpu = ArraysCache(size=2)
+            c_cpu[0] = cs0
+            c_cpu[1] = ss0
+            with mx.stream(mx.cpu):
+                y_cpu = gdp(x, cache=c_cpu)
+
+            mx.eval(y_mt, c_mt[0], c_mt[1], y_seq, c_seq[0], c_seq[1], y_cpu, c_cpu[0], c_cpu[1])
+            assert y_mt.shape == (B, T, 256)
+            assert c_mt[0].shape == cs0.shape and c_mt[1].shape == ss0.shape
+            dy_seq = float(mx.max(mx.abs(y_mt.astype(mx.float32) - y_seq.astype(mx.float32))).item())
+            dcs_seq = float(mx.max(mx.abs(c_mt[0].astype(mx.float32) - c_seq[0].astype(mx.float32))).item())
+            dss_seq = float(mx.max(mx.abs(c_mt[1] - c_seq[1])).item())
+            dy_cpu = float(mx.max(mx.abs(y_mt.astype(mx.float32) - y_cpu.astype(mx.float32))).item())
+            assert dy_seq < 5e-3, f"GDP mt vs seq y err={dy_seq} (B={B}, T={T}, lb={lb})"
+            assert dcs_seq < 5e-3, f"GDP mt vs seq conv_state err={dcs_seq}"
+            assert dss_seq < 5e-3, f"GDP mt vs seq ssm_state err={dss_seq}"
+            assert dy_cpu < 2e-2, f"GDP mt vs cpu y err={dy_cpu} (B={B}, T={T}, lb={lb})"
+
+    # 3. Deduplicated multi-token OCP MXFP4 MistralSwitchMLP (T = 2, 3, 4)
+    E, L, I, top_k = 32, 64, 128, 6
+    smlp = MistralSwitchMLP(L, I, E, clamp_scale=16.0, mxfp4=True)
+    smlp.w1.weight = mx.random.randint(0, 2**31 - 1, smlp.w1.weight.shape, dtype=mx.uint32)
+    smlp.w1.scales = mx.random.randint(120, 125, smlp.w1.scales.shape, dtype=mx.uint8)
+    smlp.w2.weight = mx.random.randint(0, 2**31 - 1, smlp.w2.weight.shape, dtype=mx.uint32)
+    smlp.w2.scales = mx.random.randint(120, 125, smlp.w2.scales.shape, dtype=mx.uint8)
+    mx.eval(smlp.parameters())
+
+    for T in (2, 3, 4):
+        x = (mx.random.normal((1, T, L)) * 0.25).astype(mx.bfloat16)
+        wts = (mx.random.uniform(0.05, 0.3, (1, T, top_k))).astype(mx.float32)
+        index_cases = {
+            "unique": mx.arange(T * top_k, dtype=mx.uint32).reshape(1, T, top_k) % E,
+            "partial_overlap": (mx.arange(T * top_k, dtype=mx.uint32) % 9).reshape(1, T, top_k),
+            "full_overlap": mx.broadcast_to(
+                mx.arange(top_k, dtype=mx.uint32)[None, None, :], (1, T, top_k)
+            ),
+            # Edge case: repeated expert ID within the SAME token!
+            "intra_tok_dup": mx.full((1, T, top_k), 5, dtype=mx.uint32),
+        }
+        mx.eval(x, wts, *index_cases.values())
+
+        for label, idx in index_cases.items():
+            got_w = smlp(x, idx, weights=wts)
+            got_raw = smlp(x, idx, weights=None)
+            # Reference via gather_qmm + clamped_relu2
+            xe = mx.expand_dims(x, (-2, -3))
+            h_ref = clamped_relu2(smlp.w1(xe, idx, sorted_indices=False), 16.0)
+            raw_ref = smlp.w2(h_ref, idx, sorted_indices=False).squeeze(-2)
+            w_ref = mx.sum(raw_ref.astype(mx.float32) * wts[..., None], axis=-2).astype(mx.bfloat16)
+            mx.eval(got_w, got_raw, w_ref, raw_ref)
+
+            diff_raw = float(mx.max(mx.abs(got_raw.astype(mx.float32) - raw_ref.astype(mx.float32))).item())
+            diff_w = float(mx.max(mx.abs(got_w.astype(mx.float32) - w_ref.astype(mx.float32))).item())
+            scale_ref = max(float(mx.max(mx.abs(raw_ref.astype(mx.float32))).item()), 1.0)
+            assert diff_raw / scale_ref < 2e-2, f"MXFP4 dedup raw T={T} {label} rel={diff_raw/scale_ref}"
+            assert diff_w / scale_ref < 2e-2, f"MXFP4 dedup weighted T={T} {label} rel={diff_w/scale_ref}"
+
+    # 4. Compiled T <= 4 MistralLatentMoE router (both score & logit bias spaces)
+    for bias_space in ("score", "logit"):
+        args_moe = ModelArgs(
+            hidden_size=128,
+            moe_latent_size=64,
+            n_routed_experts=32,
+            num_experts_per_tok=4,
+            moe_intermediate_size=128,
+            n_shared_experts=1,
+            router_bias_space=bias_space,
+            experts_mxfp4=True,
+        )
+        moe = MistralLatentMoE(args_moe)
+        moe.update(_tm(lambda a: a.astype(mx.bfloat16) if a.dtype == mx.float32 else a, moe.parameters()))
+        moe.router_biases = mx.random.normal((32,), dtype=mx.float32) * 0.1
+        moe.experts.w1.weight = mx.random.randint(0, 2**31 - 1, moe.experts.w1.weight.shape, dtype=mx.uint32)
+        moe.experts.w1.scales = mx.random.randint(120, 124, moe.experts.w1.scales.shape, dtype=mx.uint8)
+        moe.experts.w2.weight = mx.random.randint(0, 2**31 - 1, moe.experts.w2.weight.shape, dtype=mx.uint32)
+        moe.experts.w2.scales = mx.random.randint(120, 124, moe.experts.w2.scales.shape, dtype=mx.uint8)
+        mx.eval(moe.parameters())
+
+        for T in (2, 3, 4):
+            ffn_in = (mx.random.normal((1, T, 128)) * 0.2).astype(mx.bfloat16)
+            sc_in = (mx.random.normal((1, T, 128)) * 0.2).astype(mx.bfloat16)
+            mx.eval(ffn_in, sc_in)
+            y_gpu = moe(ffn_in, sc_in)
+            with mx.stream(mx.cpu):
+                y_cpu = moe(ffn_in, sc_in)
+            mx.eval(y_gpu, y_cpu)
+            err = float(mx.max(mx.abs(y_gpu.astype(mx.float32) - y_cpu.astype(mx.float32))).item())
+            scale_m = max(float(mx.max(mx.abs(y_cpu.astype(mx.float32))).item()), 1.0)
+            assert err / scale_m < 3e-2, f"MistralLatentMoE T={T} {bias_space} rel={err/scale_m}"

@@ -42,6 +42,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import mlx.core as mx
 import mlx.nn as nn
 from mlx_lm.models.base import create_attention_mask
+from mlx_lm.models.gated_delta import normalize_qk
 
 from .cache import DSAKVCache
 from .config import ModelArgs
@@ -51,6 +52,11 @@ from .model import (
     MistralSparseMQAAttention,
     _map_ml5_sublayer_rest,
 )
+
+try:
+    from .model import _get_gdp_mega_kernel
+except Exception:  # noqa: BLE001
+    _get_gdp_mega_kernel = None
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +69,11 @@ _MTP_EXPERT_WEIGHT_RE = re.compile(
 # Thread-local n_confirmed carrier so verify-window GDP rollback capture works
 # without replacing MistralLarge5Model.__call__ or MistralLarge5DecoderLayer.__call__.
 _MTP_N_CONFIRMED = threading.local()
+
+# Thread-local projection capture so GDP rollback replays ONLY the tiny conv+delta
+# state update (~0.3 ms across 32 layers) instead of re-reading 3.66 GB of GDP
+# projection weights (~8.1 ms per rejection cycle!).
+_MTP_PROJ_CAPTURE = threading.local()
 
 # Standalone activation flag fallback (used by unit tests when called directly
 # outside omlx.patches.mlx_lm_mtp).
@@ -373,9 +384,163 @@ def _project_logits(model: Any, hidden: mx.array) -> mx.array:
     return logits
 
 
+def _replay_gdp_state_only(
+    attn: Any,
+    proj_cap: Tuple[Optional[mx.array], mx.array, mx.array, mx.array, mx.array],
+    conv0: Optional[mx.array],
+    ssm0: Optional[mx.array],
+    keep: int,
+    cache: Any,
+) -> None:
+    """Replay ONLY the conv1d + Householder delta state update for `keep` tokens.
+
+    Reads zero GDP projection weights (`wq/wk/wv/wo_gate/w_decay/w_beta/o_proj`),
+    skipping 3.66 GB/reject of BF16 DRAM traffic on 95B (~0.3 ms vs ~8.1 ms).
+    """
+    full_proj, mixed_qkv, gate, decay_logits, beta_logits = proj_cap
+    B = mixed_qkv.shape[0]
+    H = attn.num_k_heads
+    R = attn.num_householder
+    Dk = attn.head_k_dim
+    Dv = attn.head_v_dim
+    dtype = mixed_qkv.dtype
+    n_keep = attn.conv_kernel_size - 1
+
+    cs = conv0 if conv0 is not None else mx.zeros((B, n_keep, attn.conv_dim), dtype=dtype)
+    ss = ssm0 if ssm0 is not None else mx.zeros((B, H, Dv, Dk), dtype=mx.float32)
+
+    # Fast path: exact 95B Metal mega-kernel looped `keep` times (0.28–0.55 ms / 32 layers).
+    if (
+        _get_gdp_mega_kernel is not None
+        and Dk == 128
+        and Dv == 64
+        and R == 3
+        and attn.conv_kernel_size == 4
+        and mx.default_device() == mx.gpu
+        and mx.metal.is_available()
+        and dtype in (mx.bfloat16, mx.float16, mx.float32)
+        and attn.conv1d.weight.dtype == dtype
+        and attn.o_norm.weight.dtype == dtype
+        and hasattr(attn, "_get_fp32_decay_params")
+    ):
+        if full_proj is not None:
+            proj_seq = full_proj[:, :keep, :]
+        else:
+            proj_seq = mx.concatenate(
+                [
+                    mixed_qkv[:, :keep, :],
+                    gate[:, :keep, :],
+                    decay_logits[:, :keep, :],
+                    beta_logits[:, :keep, :],
+                ],
+                axis=-1,
+            )
+        conv_w = attn.conv1d.weight
+        cw_cached = getattr(attn, "_cached_conv_w2d", None)
+        if cw_cached is not None and cw_cached[1] == id(conv_w):
+            conv_w2d = cw_cached[0]
+        else:
+            conv_w2d = mx.contiguous(conv_w.reshape(attn.conv_dim, 4))
+            object.__setattr__(attn, "_cached_conv_w2d", (conv_w2d, id(conv_w)))
+
+        a_log_f32, dt_bias_f32, params_arr = attn._get_fp32_decay_params()
+        kern = _get_gdp_mega_kernel()
+        for s in range(keep):
+            _, cs, ss = kern(
+                inputs=[
+                    mx.contiguous(proj_seq[:, s, :]),
+                    mx.contiguous(cs),
+                    conv_w2d,
+                    a_log_f32,
+                    dt_bias_f32,
+                    attn.o_norm.weight,
+                    mx.contiguous(ss),
+                    params_arr,
+                ],
+                template=[
+                    ("InT", dtype),
+                    ("H", H),
+                    ("HAS_LB", attn.decay_lower_bound is not None),
+                ],
+                grid=(H * 256, B, 1),
+                threadgroup=(256, 1, 1),
+                output_shapes=[
+                    (B, attn.output_dim),
+                    (B, 3, attn.conv_dim),
+                    (B, H, Dv, Dk),
+                ],
+                output_dtypes=[dtype, dtype, mx.float32],
+            )
+        cache[0] = cs
+        cache[1] = ss
+        cache.advance(keep)
+        return
+
+    # General projection-free state-only replay (CPU or arbitrary dims).
+    qkv_k = mixed_qkv[:, :keep, :]
+    dec_k = decay_logits[:, :keep, :]
+    beta_k = beta_logits[:, :keep, :]
+
+    conv_input = mx.concatenate([cs, qkv_k], axis=1)
+    cache[0] = mx.contiguous(conv_input[:, -n_keep:, :])
+
+    conv_out = nn.silu(attn.conv1d(conv_input))
+    q_raw, k_raw, v_raw = mx.split(
+        conv_out, [attn.q_dim, attn.q_dim + attn.k_dim], axis=-1
+    )
+    q = q_raw.reshape(B, keep, H, Dk)
+    k = k_raw.reshape(B, keep, H, R, Dk)
+    v = v_raw.reshape(B, keep, H, R, Dv)
+
+    q, k = normalize_qk(q, k, inv_scale=Dk**-0.5, eps=1e-6)
+
+    log_decay = -mx.exp(attn.A_log.astype(mx.float32)) * nn.softplus(
+        dec_k.astype(mx.float32) + attn.dt_bias.astype(mx.float32)
+    )
+    if attn.decay_lower_bound is not None:
+        log_decay = mx.maximum(log_decay, attn.decay_lower_bound)
+    g_tok = mx.exp(log_decay)
+    beta_tok = mx.sigmoid(beta_k.astype(mx.float32)).reshape(B, keep, H, R)
+
+    if R > 1:
+        q_zeros = mx.zeros((B, keep, R - 1, H, Dk), dtype=q.dtype)
+        q_exp = mx.concatenate([q_zeros, q[:, :, None, :, :]], axis=2).reshape(
+            B, keep * R, H, Dk
+        )
+        k_exp = k.swapaxes(2, 3).reshape(B, keep * R, H, Dk)
+        v_exp = v.swapaxes(2, 3).reshape(B, keep * R, H, Dv)
+        g_ones = mx.ones((B, keep, R - 1, H), dtype=mx.float32)
+        g_exp = mx.concatenate([g_tok[:, :, None, :], g_ones], axis=2).reshape(
+            B, keep * R, H
+        )
+        beta_exp = beta_tok.swapaxes(2, 3).reshape(B, keep * R, H)
+    else:
+        q_exp = q
+        k_exp = k.reshape(B, keep, H, Dk)
+        v_exp = v.reshape(B, keep, H, Dv)
+        g_exp = g_tok
+        beta_exp = beta_tok.reshape(B, keep, H)
+
+    _, new_ss = attn._run_delta_steps(q_exp, k_exp, v_exp, g_exp, beta_exp, ss, None)
+    cache[1] = new_ss
+    cache.advance(keep)
+
+
 def _patch_gdp_attention(ml5: Any) -> None:
-    """Wrap ``MistralGDPAttention.__call__`` to stash rollback state on verify windows."""
+    """Wrap ``MistralGDPAttention`` to capture verify projections & rollback state."""
     cls = ml5.MistralGDPAttention
+    if hasattr(cls, "_project_inputs") and not _is_ours(cls, "_project_inputs"):
+        orig_project_inputs = cls._project_inputs
+
+        def _project_inputs(self, x: mx.array):
+            res = orig_project_inputs(self, x)
+            if getattr(_MTP_PROJ_CAPTURE, "armed", False):
+                _MTP_PROJ_CAPTURE.captured = res
+            return res
+
+        setattr(_project_inputs, _MARKER, True)
+        cls._project_inputs = _project_inputs
+
     if _is_ours(cls, "__call__"):
         return
 
@@ -395,15 +560,21 @@ def _patch_gdp_attention(ml5: Any) -> None:
             ssm0 = cache[1]
             lengths0 = getattr(cache, "lengths", None)
             lp0 = getattr(cache, "left_padding", None)
-            # Clear thread-local before calling into orig_call in case anything recurses.
             prev_tl = getattr(_MTP_N_CONFIRMED, "value", 0)
+            prev_armed = getattr(_MTP_PROJ_CAPTURE, "armed", False)
+            prev_cap = getattr(_MTP_PROJ_CAPTURE, "captured", None)
             _MTP_N_CONFIRMED.value = 0
+            _MTP_PROJ_CAPTURE.armed = mask is None and lengths0 is None
+            _MTP_PROJ_CAPTURE.captured = None
             try:
                 out = orig_call(self, x, mask=mask, cache=cache)
+                proj_cap = _MTP_PROJ_CAPTURE.captured
             finally:
                 _MTP_N_CONFIRMED.value = prev_tl
+                _MTP_PROJ_CAPTURE.armed = prev_armed
+                _MTP_PROJ_CAPTURE.captured = prev_cap
             cache.rollback_state = (conv0, ssm0)
-            cache._mtp_draft_stash = (x, lengths0, lp0)
+            cache._mtp_draft_stash = (x, lengths0, lp0, proj_cap)
             return out
         return orig_call(self, x, mask=mask, cache=cache)
 
@@ -521,6 +692,10 @@ def _patch_model(ml5: Any) -> None:
             return logits
 
         setattr(mtp_forward, _MARKER, True)
+        # MistralLarge5MTP only reads its own DSAKVCache, never the backbone cache,
+        # so BatchGenerator can async-dispatch the next draft chain before host
+        # cache rollback runs (overlaps GPU draft work with rollback bookkeeping).
+        mtp_forward._omlx_head_cache_only = True
         Model.mtp_forward = mtp_forward
 
     # 4. make_mtp_cache
@@ -585,14 +760,24 @@ def _patch_model(ml5: Any) -> None:
                 for layer, c in zip(layers, cache):
                     if layer.is_linear:
                         conv0, ssm0 = c.rollback_state
-                        x_stash, lengths0, lp0 = c._mtp_draft_stash
+                        stash = c._mtp_draft_stash
+                        if len(stash) == 4:
+                            x_stash, lengths0, lp0, proj_cap = stash
+                        else:
+                            x_stash, lengths0, lp0 = stash
+                            proj_cap = None
                         c[0] = conv0
                         c[1] = ssm0
                         c.lengths = lengths0
                         c.left_padding = lp0
                         c.rollback_state = None
                         c._mtp_draft_stash = None
-                        layer.self_attn(x_stash[:, :keep], mask=None, cache=c)
+                        if proj_cap is not None and lengths0 is None:
+                            _replay_gdp_state_only(
+                                layer.self_attn, proj_cap, conv0, ssm0, keep, c
+                            )
+                        else:
+                            layer.self_attn(x_stash[:, :keep], mask=None, cache=c)
                     else:
                         c.trim(trim_n)
             finally:
