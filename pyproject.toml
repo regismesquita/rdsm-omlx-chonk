@@ -242,7 +242,7 @@ Repository = "https://github.com/jundot/omlx"
 omlx = "omlx.cli:main"
 
 [tool.setuptools.dynamic]
-version = {attr = "omlx._version.__version__"}
+version = {attr = "omlx._version.__pep440_version__"}
 
 [tool.setuptools.packages.find]
 # omlx_web ships in the same wheel. Without apps/ the wheel is API-only.

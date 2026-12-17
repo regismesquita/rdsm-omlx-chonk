@@ -24,6 +24,9 @@ _MINIMAX_OPEN_TAG = "<mm:think>"
 _MINIMAX_CLOSE_TAG = "</mm:think>"
 _HY3_OPEN_TAG = "<think:opensource>"
 _HY3_CLOSE_TAG = "</think:opensource>"
+_MISTRAL_OPEN_TAG = "[THINK]"
+_MISTRAL_CLOSE_TAG = "[/THINK]"
+_MISTRAL_TOOL_CALLS_TAG = "[TOOL_CALLS]"
 
 
 def normalize_think_tags(text: str) -> str:
@@ -32,6 +35,8 @@ def normalize_think_tags(text: str) -> str:
         .replace(_MINIMAX_CLOSE_TAG, _CLOSE_TAG)
         .replace(_HY3_OPEN_TAG, _OPEN_TAG)
         .replace(_HY3_CLOSE_TAG, _CLOSE_TAG)
+        .replace(_MISTRAL_OPEN_TAG, _OPEN_TAG)
+        .replace(_MISTRAL_CLOSE_TAG, _CLOSE_TAG)
     )
 
 
@@ -288,12 +293,18 @@ def extract_thinking(
             remaining = text[match.end():].strip()
             return (thinking, remaining)
 
-    # Malformed: <think> opened but never closed. Drop the open tag and
-    # treat the remainder as content so the answer body is not empty.
+    # Malformed: <think> opened but never closed.
+    # If [TOOL_CALLS] starts while still in thinking (Mistral v15 protocol),
+    # close thinking implicitly right before [TOOL_CALLS].
     if '<think>' in text and '</think>' not in text:
         idx = text.index('<think>')
         before = text[:idx]
         after = text[idx + _OPEN_LEN:]
+        tc_idx = after.find(_MISTRAL_TOOL_CALLS_TAG)
+        if tc_idx >= 0:
+            thinking = after[:tc_idx].strip()
+            remaining = (before + after[tc_idx:]).strip()
+            return (thinking, remaining)
         return ("", (before + after).strip())
 
     return ("", text)
@@ -383,7 +394,7 @@ class ThinkingParser:
             if self._tags_done:
                 content_out.append(text[i:])
                 break
-            if text[i] == '<':
+            if text[i] in ("<", "["):
                 # Check if this could be a tag start
                 remaining = text[i:]
 
@@ -401,6 +412,11 @@ class ThinkingParser:
                     i += len(_HY3_OPEN_TAG)
                     continue
 
+                if can_open and remaining.startswith(_MISTRAL_OPEN_TAG):
+                    self._in_thinking = True
+                    i += len(_MISTRAL_OPEN_TAG)
+                    continue
+
                 # Try to match </think>
                 if remaining.startswith(_CLOSE_TAG):
                     self._close_thinking()
@@ -412,18 +428,32 @@ class ThinkingParser:
                     i += len(_HY3_CLOSE_TAG)
                     continue
 
+                if remaining.startswith(_MISTRAL_CLOSE_TAG):
+                    self._close_thinking()
+                    i += len(_MISTRAL_CLOSE_TAG)
+                    continue
+
+                # Mistral 5 / v15: [TOOL_CALLS] inside reasoning implicitly ends
+                # the reasoning block and emits the tool-call marker as content.
+                if self._in_thinking and remaining.startswith(_MISTRAL_TOOL_CALLS_TAG):
+                    self._close_thinking()
+                    self._text_seen = True
+                    content_out.append(_MISTRAL_TOOL_CALLS_TAG)
+                    i += len(_MISTRAL_TOOL_CALLS_TAG)
+                    continue
+
                 # Check if it could be a partial tag (not enough chars yet)
-                if self._could_be_tag(remaining):
+                if self._could_be_tag(remaining, in_thinking=self._in_thinking):
                     # Buffer the rest and wait for more data
                     self._buffer = remaining
                     break
 
-                # Not a tag, emit the '<' as regular content
+                # Not a tag, emit the '<' or '[' as regular content
                 self._text_seen = True
                 if self._in_thinking:
-                    thinking_out.append('<')
+                    thinking_out.append(text[i])
                 else:
-                    content_out.append('<')
+                    content_out.append(text[i])
                     if self._leading_only:
                         self._tags_done = True
                 i += 1
@@ -500,10 +530,10 @@ class ThinkingParser:
             return ("", partial)
 
     @staticmethod
-    def _could_be_tag(text: str) -> bool:
-        """Check if text could be the start of a <think> or </think> tag.
+    def _could_be_tag(text: str, *, in_thinking: bool = False) -> bool:
+        """Check if text could be the start of a recognised thinking tag.
 
-        Returns True if text is a proper prefix of either tag but not
+        Returns True if text is a proper prefix of a supported tag but not
         yet a complete match.
         """
         length = len(text)
@@ -511,8 +541,19 @@ class ThinkingParser:
             # Long enough to determine - not a partial tag
             return False
 
+        tags = (
+            _OPEN_TAG,
+            _CLOSE_TAG,
+            _HY3_OPEN_TAG,
+            _HY3_CLOSE_TAG,
+            _MISTRAL_OPEN_TAG,
+            _MISTRAL_CLOSE_TAG,
+        )
+        if in_thinking:
+            tags = (*tags, _MISTRAL_TOOL_CALLS_TAG)
+
         # Check against all recognised tags
-        for tag in (_OPEN_TAG, _CLOSE_TAG, _HY3_OPEN_TAG, _HY3_CLOSE_TAG):
+        for tag in tags:
             if length < len(tag) and tag[:length] == text:
                 return True
 

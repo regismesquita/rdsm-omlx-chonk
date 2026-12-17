@@ -42,6 +42,8 @@ class CacheType(Enum):
     BATCH_POOLING_CACHE = "BatchPoolingCache"
     MINIMAX_M3_KVCACHE = "MiniMaxM3KVCache"
     MINIMAX_M3_BATCH_KVCACHE = "MiniMaxM3BatchKVCache"
+    DSA_KVCACHE = "DSAKVCache"
+    BATCH_DSA_KVCACHE = "BatchDSAKVCache"
     QWEN4_QSA_KVCACHE = "QSAKVCache"
     QWEN4_QSA_QUANTIZED_KVCACHE = "QSAQuantizedKVCache"
     QWEN4_BATCH_QSA_KVCACHE = "BatchQSAKVCache"
@@ -1514,6 +1516,277 @@ class MiniMaxM3BatchKVCacheHandler(_MiniMaxM3CacheHandlerBase):
                 state.get("offset"),
                 state.get("left_padding"),
                 state.get("index_keys"),
+            )
+        return self.deserialize_state(tuple(elements), meta_state)
+
+
+class _DSACacheHandlerBase(CacheTypeHandler):
+    """Shared Mistral 5 / NemoChonk DSA sparse-MQA cache serialization helpers."""
+
+    @property
+    def supports_block_slicing(self) -> bool:
+        return False
+
+    def get_state_axis_info(self) -> tuple[CacheStateAxisInfo, ...]:
+        return (
+            CacheStateAxisInfo("keys", 2, False),
+            CacheStateAxisInfo("values", 2, False),
+            CacheStateAxisInfo("indexer_keys", 2, False),
+        )
+
+    def serialize_meta_state(self, cache_obj: Any) -> tuple[Any, ...]:
+        offset = getattr(cache_obj, "_idx", None)
+        if offset is None:
+            offset = getattr(cache_obj, "offset", 0)
+        return (int(offset or 0),)
+
+    def get_seq_len(self, state: dict[str, Any]) -> int:
+        for key_name in ("keys", "indexer_keys"):
+            arr = state.get(key_name)
+            if arr is not None and hasattr(arr, "shape") and len(arr.shape) >= 3:
+                return int(arr.shape[2])
+        return 0
+
+    def slice_state(
+        self,
+        state: dict[str, Any],
+        start_idx: int,
+        end_idx: int,
+    ) -> dict[str, Any] | None:
+        return {
+            **state,
+            "is_full_state": True,
+            "cache_type": self.cache_type.value,
+        }
+
+    def concatenate_states(self, states: list[dict[str, Any]]) -> dict[str, Any]:
+        return states[-1] if states else {}
+
+    def _get_state_keys(self) -> tuple[str, ...]:
+        return ("keys", "values", "indexer_keys")
+
+    def _get_meta_state_keys(self) -> tuple[str, ...]:
+        return ("offset",)
+
+
+class DSAKVCacheHandler(_DSACacheHandlerBase):
+    """Handler for single-sequence ``DSAKVCache`` (keys, values, indexer_keys)."""
+
+    @property
+    def cache_type(self) -> CacheType:
+        return CacheType.DSA_KVCACHE
+
+    @property
+    def supports_block_slicing(self) -> bool:
+        return True
+
+    def get_state_axis_info(self) -> tuple[CacheStateAxisInfo, ...]:
+        return (
+            CacheStateAxisInfo("keys", 2, True),
+            CacheStateAxisInfo("values", 2, True),
+            CacheStateAxisInfo("indexer_keys", 2, True),
+        )
+
+    def serialize_state(self, cache_obj: Any) -> tuple[Any, ...]:
+        raw = cache_obj.state
+        if isinstance(raw, (list, tuple)) and len(raw) >= 3:
+            return (raw[0], raw[1], raw[2])
+        if isinstance(raw, (list, tuple)) and len(raw) == 2:
+            return (raw[0], raw[1], None)
+        return (None, None, None)
+
+    def extract_state(self, cache_obj: Any) -> dict[str, Any]:
+        keys, values, indexer_keys = self.serialize_state(cache_obj)
+        return {
+            "keys": keys,
+            "values": values,
+            "indexer_keys": indexer_keys,
+            "states": (keys, values, indexer_keys),
+            "cache_type": self.cache_type.value,
+        }
+
+    def slice_state(
+        self,
+        state: dict[str, Any],
+        start_idx: int,
+        end_idx: int,
+    ) -> dict[str, Any] | None:
+        if not HAS_MLX:
+            return None
+
+        keys = state.get("keys")
+        values = state.get("values")
+        indexer_keys = state.get("indexer_keys")
+        if keys is None or values is None:
+            return None
+
+        try:
+            seq_len = int(keys.shape[2])
+            actual_end = min(end_idx, seq_len)
+            if start_idx >= actual_end:
+                return None
+
+            keys_slice = keys[:, :, start_idx:actual_end, :]
+            values_slice = values[:, :, start_idx:actual_end, :]
+            if indexer_keys is not None:
+                ik_end = min(actual_end, int(indexer_keys.shape[2]))
+                ik_slice = indexer_keys[:, :, start_idx:ik_end, :]
+            else:
+                ik_slice = None
+
+            return {
+                "keys": keys_slice,
+                "values": values_slice,
+                "indexer_keys": ik_slice,
+                "states": (keys_slice, values_slice, ik_slice),
+                "cache_type": self.cache_type.value,
+            }
+        except Exception as e:
+            logger.warning("Failed to slice DSAKVCache state: %s", e)
+            return None
+
+    def concatenate_states(self, states: list[dict[str, Any]]) -> dict[str, Any]:
+        if not HAS_MLX or not states:
+            return {}
+
+        keys_list = [s.get("keys") for s in states if s.get("keys") is not None]
+        values_list = [s.get("values") for s in states if s.get("values") is not None]
+        ik_list = [
+            s.get("indexer_keys") for s in states if s.get("indexer_keys") is not None
+        ]
+        if not keys_list or not values_list:
+            return {}
+
+        keys = mx.concatenate(keys_list, axis=2)
+        values = mx.concatenate(values_list, axis=2)
+        indexer_keys = mx.concatenate(ik_list, axis=2) if ik_list else None
+        return {
+            "keys": keys,
+            "values": values,
+            "indexer_keys": indexer_keys,
+            "states": (keys, values, indexer_keys),
+            "cache_type": self.cache_type.value,
+        }
+
+    def deserialize_state(
+        self,
+        elements: tuple[Any, ...],
+        meta_state: Any | None = None,
+    ) -> Any:
+        try:
+            from ..patches.mistral_large5.cache import DSAKVCache
+        except Exception as e:  # noqa: BLE001
+            logger.error("DSAKVCache unavailable: %s", e)
+            return None
+
+        keys = elements[0] if len(elements) > 0 else None
+        values = elements[1] if len(elements) > 1 else None
+        indexer_keys = elements[2] if len(elements) > 2 else None
+
+        cache = DSAKVCache()
+        cache.state = (keys, values, indexer_keys)
+        return cache
+
+    def reconstruct_cache(
+        self,
+        state: dict[str, Any],
+        meta_state: tuple | None = None,
+    ) -> Any:
+        elements = state.get("states")
+        if elements is None:
+            elements = (
+                state.get("keys"),
+                state.get("values"),
+                state.get("indexer_keys"),
+            )
+        return self.deserialize_state(tuple(elements), meta_state)
+
+
+class BatchDSAKVCacheHandler(_DSACacheHandlerBase):
+    """Handler for batched ``BatchDSAKVCache``."""
+
+    @property
+    def cache_type(self) -> CacheType:
+        return CacheType.BATCH_DSA_KVCACHE
+
+    def get_state_axis_info(self) -> tuple[CacheStateAxisInfo, ...]:
+        return (
+            CacheStateAxisInfo("keys", 2, False),
+            CacheStateAxisInfo("values", 2, False),
+            CacheStateAxisInfo("indexer_keys", 2, False),
+            CacheStateAxisInfo("offset", None, False),
+            CacheStateAxisInfo("left_padding", None, False),
+        )
+
+    def _get_state_keys(self) -> tuple[str, ...]:
+        return ("keys", "values", "indexer_keys", "offset", "left_padding")
+
+    def serialize_state(self, cache_obj: Any) -> tuple[Any, ...]:
+        raw = cache_obj.state
+        if isinstance(raw, (list, tuple)) and len(raw) >= 5:
+            return (raw[0], raw[1], raw[2], raw[3], raw[4])
+        return (None, None, None, None, None)
+
+    def extract_state(self, cache_obj: Any) -> dict[str, Any]:
+        keys, values, indexer_keys, offset, left_padding = self.serialize_state(
+            cache_obj
+        )
+        return {
+            "keys": keys,
+            "values": values,
+            "indexer_keys": indexer_keys,
+            "offset": offset,
+            "left_padding": left_padding,
+            "states": (keys, values, indexer_keys, offset, left_padding),
+            "is_full_state": True,
+            "cache_type": self.cache_type.value,
+        }
+
+    def deserialize_state(
+        self,
+        elements: tuple[Any, ...],
+        meta_state: Any | None = None,
+    ) -> Any:
+        try:
+            from ..patches.mistral_large5.cache import BatchDSAKVCache
+        except Exception as e:  # noqa: BLE001
+            logger.error("BatchDSAKVCache unavailable: %s", e)
+            return None
+
+        keys = elements[0] if len(elements) > 0 else None
+        values = elements[1] if len(elements) > 1 else None
+        indexer_keys = elements[2] if len(elements) > 2 else None
+        offset = elements[3] if len(elements) > 3 else None
+        left_padding = elements[4] if len(elements) > 4 else None
+
+        if left_padding is not None and hasattr(left_padding, "tolist"):
+            lp_list = [int(v) for v in left_padding.tolist()]
+        elif isinstance(left_padding, (list, tuple)):
+            lp_list = [int(v) for v in left_padding]
+        else:
+            lp_list = [0]
+
+        cache = BatchDSAKVCache(lp_list)
+        if offset is None:
+            offset = cache.offset
+        if left_padding is None:
+            left_padding = cache.left_padding
+        cache.state = (keys, values, indexer_keys, offset, left_padding)
+        return cache
+
+    def reconstruct_cache(
+        self,
+        state: dict[str, Any],
+        meta_state: tuple | None = None,
+    ) -> Any:
+        elements = state.get("states")
+        if elements is None:
+            elements = (
+                state.get("keys"),
+                state.get("values"),
+                state.get("indexer_keys"),
+                state.get("offset"),
+                state.get("left_padding"),
             )
         return self.deserialize_state(tuple(elements), meta_state)
 

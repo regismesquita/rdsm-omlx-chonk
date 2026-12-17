@@ -2094,6 +2094,7 @@ class BlockAwarePrefixCache(CacheManager):
             "ArraysCache",
             "CacheList",
             "MiniMaxM3BatchKVCache",
+            "BatchDSAKVCache",
         }
 
         # Step 1: Search for a sliceable KVCache layer (full attention)
@@ -2157,6 +2158,7 @@ class BlockAwarePrefixCache(CacheManager):
             "ArraysCache",
             "CacheList",
             "MiniMaxM3BatchKVCache",
+            "BatchDSAKVCache",
         }
         max_seq_len = 0
         for layer_idx, layer_state in enumerate(cache_data):
@@ -5415,6 +5417,7 @@ class BlockAwarePrefixCache(CacheManager):
             "Affine8KVCache",
             "BatchAffine8KVCache",
             "MiniMaxM3KVCache",
+            "DSAKVCache",
         }
         non_sliceable_types = {
             "ArraysCache",
@@ -5422,6 +5425,7 @@ class BlockAwarePrefixCache(CacheManager):
             "BatchRotatingKVCache",
             "CacheList",
             "MiniMaxM3BatchKVCache",
+            "BatchDSAKVCache",
         }
 
         expected_seq_len = None

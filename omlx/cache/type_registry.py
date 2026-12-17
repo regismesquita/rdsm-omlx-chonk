@@ -11,10 +11,12 @@ from typing import Any, Dict
 
 from .type_handlers import (
     ArraysCacheHandler,
+    BatchDSAKVCacheHandler,
     CacheListHandler,
     CacheType,
     CacheTypeHandler,
     ChunkedKVCacheHandler,
+    DSAKVCacheHandler,
     DefaultCacheHandler,
     KVCacheHandler,
     MiniMaxM3BatchKVCacheHandler,
@@ -83,6 +85,8 @@ class CacheTypeRegistry:
         "BatchPoolingCache": CacheType.BATCH_POOLING_CACHE,
         "MiniMaxM3KVCache": CacheType.MINIMAX_M3_KVCACHE,
         "MiniMaxM3BatchKVCache": CacheType.MINIMAX_M3_BATCH_KVCACHE,
+        "DSAKVCache": CacheType.DSA_KVCACHE,
+        "BatchDSAKVCache": CacheType.BATCH_DSA_KVCACHE,
         "QSAKVCache": CacheType.QWEN4_QSA_KVCACHE,
         "QSAQuantizedKVCache": CacheType.QWEN4_QSA_QUANTIZED_KVCACHE,
         "BatchQSAKVCache": CacheType.QWEN4_BATCH_QSA_KVCACHE,
@@ -278,6 +282,8 @@ def _initialize_default_handlers() -> None:
     CacheTypeRegistry.register(CacheListHandler())
     CacheTypeRegistry.register(MiniMaxM3KVCacheHandler())
     CacheTypeRegistry.register(MiniMaxM3BatchKVCacheHandler())
+    CacheTypeRegistry.register(DSAKVCacheHandler())
+    CacheTypeRegistry.register(BatchDSAKVCacheHandler())
     CacheTypeRegistry.register(Qwen4QSAKVCacheHandler())
     CacheTypeRegistry.register(Qwen4QSAQuantizedKVCacheHandler())
     CacheTypeRegistry.register(Qwen4BatchQSAKVCacheHandler())

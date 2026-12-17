@@ -27,8 +27,23 @@ def normalize_update_channel(channel: str | None) -> str:
     return UPDATE_CHANNEL_STABLE
 
 
+def parse_omlx_version(raw: str) -> Version:
+    """Parse an oMLX version string into a PEP 440 Version.
+
+    Tolerates multi-'+' local build tags (e.g. ``0.8.6rc2+chonk+mistral``)
+    by normalizing extra '+' separators in the local segment to '.'.
+    """
+    try:
+        return Version(raw)
+    except InvalidVersion:
+        if "+" in raw:
+            public, local = raw.split("+", 1)
+            return Version(f"{public}+{local.replace('+', '.')}")
+        raise
+
+
 def effective_update_channel(channel: str, current_version: str) -> str:
-    version = Version(current_version)
+    version = parse_omlx_version(current_version)
     return next(
         candidate
         for candidate in UPDATE_CHANNELS[UPDATE_CHANNELS.index(channel) :]

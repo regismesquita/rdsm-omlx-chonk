@@ -29,6 +29,11 @@ from transformers.utils.chat_template_utils import render_jinja_template
 from . import gguf
 from .model_settings import QWEN4_EXP_MODEL_TYPES
 from .patches.inkling2 import INKLING2_MODEL_TYPES
+from .patches.mistral_large5 import (
+    MISTRAL_LARGE5_MODEL_TYPES,
+    is_mistral_large5_dir,
+    load_mistral_large5_config,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +128,7 @@ MLX_LM_TEXT_ONLY_MODEL_TYPES = {
     "kimi_k31",
     "mimo_v2",
     "mimo_v2_flash",
+    *MISTRAL_LARGE5_MODEL_TYPES,
 }
 
 _MIMO_VISION_SIDECAR = Path("omnimodal/vision_encoder.safetensors")
@@ -724,6 +730,28 @@ def _architecture_indicates_causal_lm(architectures: list[str]) -> bool:
     return any("causallm" in arch.lower() for arch in architectures)
 
 
+def _load_discovery_config(model_path: Path) -> dict | None:
+    """Load config.json, or normalize params.json for Mistral 5 / NemoChonk."""
+    config_path = model_path / "config.json"
+    if config_path.is_file():
+        try:
+            with open(config_path, encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else None
+        except (OSError, ValueError):
+            return None
+    if is_mistral_large5_dir(model_path):
+        try:
+            return load_mistral_large5_config(model_path)
+        except Exception as e:
+            logger.debug(
+                "Failed to load mistral_large5 params.json for %s: %s",
+                model_path,
+                e,
+            )
+    return None
+
+
 def detect_model_type(model_path: Path) -> ModelType:
     """
     Detect model type from config.json.
@@ -749,14 +777,8 @@ def detect_model_type(model_path: Path) -> ModelType:
         Model type: "llm", "vlm", "embedding", "reranker", "audio_stt",
         "audio_tts", "audio_sts", or "decision"
     """
-    config_path = model_path / "config.json"
-    if not config_path.exists():
-        return "llm"
-
-    try:
-        with open(config_path) as f:
-            config = json.load(f)
-    except (json.JSONDecodeError, IOError):
+    config = _load_discovery_config(model_path)
+    if config is None:
         return "llm"
 
     if decision_kind(model_path, config) is not None:
@@ -975,6 +997,9 @@ def detect_thinking_default(
     if template_text is None:
         template_text = _read_chat_template_text(model_path)
 
+    if is_mistral_large5_dir(model_path):
+        return True
+
     if not template_text or "enable_thinking" not in template_text:
         return None
 
@@ -1052,15 +1077,8 @@ def _read_model_context_length(model_path: Path) -> int | None:
         Positive integer context length, or ``None`` when no usable
         value was found in any of the above.
     """
-    config_path = model_path / "config.json"
-    if config_path.exists():
-        try:
-            with open(config_path, encoding="utf-8") as f:
-                model_config = json.load(f)
-        except (OSError, json.JSONDecodeError) as e:
-            logger.debug(f"Failed to read config.json for {model_path}: {e}")
-            model_config = {}
-
+    model_config = _load_discovery_config(model_path)
+    if model_config is not None:
         for key in _CONTEXT_LENGTH_KEYS:
             value = model_config.get(key)
             if isinstance(value, int) and value > 0:
@@ -1133,6 +1151,23 @@ def detect_reasoning_effort(
     None means the template does not read ``reasoning_effort``. An empty list
     means it reads the value but names none of the standard levels.
     """
+    if is_mistral_large5_dir(model_path):
+        # Tekken v15 declares model_settings_builder.reasoning_effort.values (low/high/max).
+        tekken_path = model_path / "tekken.json"
+        if tekken_path.is_file():
+            try:
+                tekken_data = json.loads(tekken_path.read_text(encoding="utf-8"))
+                values = (
+                    (tekken_data.get("model_settings_builder") or {})
+                    .get("reasoning_effort", {})
+                    .get("values")
+                )
+                if isinstance(values, list) and values:
+                    return [str(v) for v in values]
+            except (OSError, ValueError):
+                pass
+        return ["low", "high", "max"]
+
     if template_text is None:
         template_text = _read_chat_template_text(model_path)
     if not template_text or "reasoning_effort" not in template_text:
@@ -1293,8 +1328,10 @@ def _register_adapter(adapters: dict[str, str], path: Path, adapter_id: str) -> 
 
 
 def _is_model_dir(path: Path) -> bool:
-    """Check if a directory contains a valid model (has config.json)."""
-    return (path / "config.json").exists() and not _is_adapter_dir(path)
+    """Check if a directory contains a valid model (config.json or Mistral 5 params.json)."""
+    return (
+        (path / "config.json").exists() or is_mistral_large5_dir(path)
+    ) and not _is_adapter_dir(path)
 
 
 _SHARD_FILE_RE = re.compile(r"-(\d+)-of-(\d+)\.safetensors$")
@@ -1313,7 +1350,13 @@ def _missing_weight_shards(model_dir: Path) -> tuple[int, list[str], str] | None
     Returns (missing count, up to 3 example names, manifest description), or
     None when the directory is complete or makes no shard promises.
     """
-    idx_path = model_dir / "model.safetensors.index.json"
+    idx_name = "model.safetensors.index.json"
+    idx_path = model_dir / idx_name
+    if not idx_path.is_file():
+        consolidated_idx = model_dir / "consolidated.safetensors.index.json"
+        if consolidated_idx.is_file():
+            idx_name = "consolidated.safetensors.index.json"
+            idx_path = consolidated_idx
     index_missing: tuple[int, list[str]] | None = None
     if idx_path.is_file():
         try:
@@ -1351,7 +1394,7 @@ def _missing_weight_shards(model_dir: Path) -> tuple[int, list[str], str] | None
                     return None
                 referenced_count = len(referenced_shards)
                 if len(missing) < referenced_count:
-                    return len(missing), missing[:3], "model.safetensors.index.json"
+                    return len(missing), missing[:3], idx_name
                 # Every shard the index references is absent. An interrupted
                 # download keeps the shards it already fetched, so
                 # zero-of-referenced is not that shape — it is a stale index
@@ -1419,7 +1462,7 @@ def _missing_weight_shards(model_dir: Path) -> tuple[int, list[str], str] | None
             n_missing, examples = index_missing
             logger.warning(
                 f"Model at {model_dir} ships a stale "
-                f"model.safetensors.index.json: none of the {n_missing} "
+                f"{idx_name}: none of the {n_missing} "
                 f"shard(s) it references exist (e.g. {', '.join(examples)}), "
                 f"but the weight files present form a complete set — "
                 f"registering the model anyway."
@@ -1429,7 +1472,7 @@ def _missing_weight_shards(model_dir: Path) -> tuple[int, list[str], str] | None
         # (interrupted download before the first shard finished) — skip, and
         # report against the only manifest available.
         n_missing, examples = index_missing
-        return n_missing, examples, "model.safetensors.index.json"
+        return n_missing, examples, idx_name
     return None
 
 
@@ -1710,6 +1753,12 @@ def _is_hf_cache_mlx_compatible(model_dir: Path, source_repo_id: str) -> bool:
         except (OSError, ValueError, TypeError, KeyError) as error:
             logger.debug("Invalid K2 cache checkpoint %s: %s", source_repo_id, error)
             return False
+    if is_mistral_large5_dir(model_dir):
+        if list(model_dir.glob("consolidated-*.safetensors")) or list(
+            model_dir.glob("model*.safetensors")
+        ):
+            return True
+        return False
     if not list(model_dir.glob("model*.safetensors")):
         logger.debug(f"Skipping HF cache model without model*.safetensors: {source_repo_id}")
         return False
@@ -1836,9 +1885,7 @@ def _register_model(
         # The routing below reads this even when config.json does not parse.
         _config: dict = {}
         try:
-            import json
-            with open(model_dir / "config.json") as f:
-                loaded = json.load(f)
+            loaded = _load_discovery_config(model_dir)
             if isinstance(loaded, dict):
                 _config = loaded
             config_model_type = _config.get("model_type", "")

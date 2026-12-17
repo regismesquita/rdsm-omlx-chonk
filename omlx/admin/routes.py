@@ -142,6 +142,7 @@ from ..utils.network import is_loopback_bind, is_loopback_bind_host
 from ..utils.release_check import (
     effective_update_channel,
     normalize_update_channel,
+    parse_omlx_version,
     select_latest_release,
 )
 from ..utils.tls import normalize_tls_path
@@ -403,8 +404,21 @@ _DRAFT_FEATURES = ("dflash", "specprefill", "vlm_mtp")
 
 
 def _model_config(entry) -> dict:
+    path = Path(entry.model_path)
     try:
-        config = json.loads((Path(entry.model_path) / "config.json").read_text())
+        config_path = path / "config.json"
+        if config_path.is_file():
+            config = json.loads(config_path.read_text())
+        else:
+            from ..patches.mistral_large5 import (
+                is_mistral_large5_dir,
+                load_mistral_large5_config,
+            )
+
+            if is_mistral_large5_dir(path):
+                config = load_mistral_large5_config(path)
+            else:
+                return {}
     except (OSError, ValueError, TypeError):
         return {}
     return config if isinstance(config, dict) else {}
@@ -1383,12 +1397,24 @@ def _mtp_compat_for_model(
     if not model_path:
         return False, "model_path missing"
     cfg_path = Path(model_path) / "config.json"
-    if not cfg_path.exists():
-        return False, "config.json not found"
-    try:
-        cfg = json.loads(cfg_path.read_text())
-    except Exception as e:
-        return False, f"failed to read config: {e}"
+    if cfg_path.exists():
+        try:
+            cfg = json.loads(cfg_path.read_text())
+        except Exception as e:
+            return False, f"failed to read config: {e}"
+    else:
+        from ..patches.mistral_large5 import (
+            is_mistral_large5_dir,
+            load_mistral_large5_config,
+        )
+
+        if is_mistral_large5_dir(model_path):
+            try:
+                cfg = load_mistral_large5_config(model_path)
+            except Exception as e:
+                return False, f"failed to read params.json: {e}"
+        else:
+            return False, "config.json not found"
     model_type = cfg.get("model_type")
     if model_type in ("minimax_m3", "minimax_m3_vl"):
         # MiniMax M3.1 ships its DSpark draft in a dspark/ folder instead of
@@ -4861,36 +4887,50 @@ async def get_generation_config(
     model_path = Path(entry.model_path)
     result = engine_pool.recommended_sampling_settings(entry)
 
-    # Read config.json for max_position_embeddings → max_context_window
+    # Read config.json (or Mistral 5 params.json) for max_position_embeddings → max_context_window
     config_path = model_path / "config.json"
+    model_config: dict | None = None
     if config_path.exists():
         try:
             with open(config_path, encoding="utf-8") as f:
-                model_config = json_module.load(f)
-
-            max_pos = (
-                model_config.get("max_position_embeddings")
-                or model_config.get("max_seq_len")
-                or model_config.get("seq_length")
-                or model_config.get("n_positions")
-            )
-
-            # Nested config fallback (VLM, MoE models like Qwen3.5, GLM-4V)
-            if not max_pos:
-                text_config = model_config.get("text_config", {})
-                if isinstance(text_config, dict):
-                    max_pos = (
-                        text_config.get("max_position_embeddings")
-                        or text_config.get("max_seq_len")
-                        or text_config.get("seq_length")
-                        or text_config.get("n_positions")
-                    )
-
-            if max_pos and isinstance(max_pos, int):
-                result["max_context_window"] = max_pos
-
+                loaded = json_module.load(f)
+            if isinstance(loaded, dict):
+                model_config = loaded
         except (json_module.JSONDecodeError, OSError) as e:
             logger.warning(f"Failed to parse config.json for {model_id}: {e}")
+    else:
+        from ..patches.mistral_large5 import (
+            is_mistral_large5_dir,
+            load_mistral_large5_config,
+        )
+
+        if is_mistral_large5_dir(model_path):
+            try:
+                model_config = load_mistral_large5_config(model_path)
+            except Exception as e:
+                logger.warning(f"Failed to parse params.json for {model_id}: {e}")
+
+    if model_config is not None:
+        max_pos = (
+            model_config.get("max_position_embeddings")
+            or model_config.get("max_seq_len")
+            or model_config.get("seq_length")
+            or model_config.get("n_positions")
+        )
+
+        # Nested config fallback (VLM, MoE models like Qwen3.5, GLM-4V)
+        if not max_pos:
+            text_config = model_config.get("text_config", {})
+            if isinstance(text_config, dict):
+                max_pos = (
+                    text_config.get("max_position_embeddings")
+                    or text_config.get("max_seq_len")
+                    or text_config.get("seq_length")
+                    or text_config.get("n_positions")
+                )
+
+        if max_pos and isinstance(max_pos, int):
+            result["max_context_window"] = max_pos
 
     if not result:
         raise HTTPException(
@@ -8966,7 +9006,7 @@ async def list_hf_models(is_admin: bool = Depends(require_admin)):
                 gguf_folders.append((subdir, subdir.name, "local"))
             elif is_adapter_dir(subdir):
                 _add_adapter(subdir, subdir.name)
-            elif (subdir / "config.json").exists():
+            elif (subdir / "config.json").exists() or _is_mistral_large5_folder(subdir):
                 # Level 1: direct model folder
                 _add_model(subdir, subdir.name)
             else:
@@ -9004,7 +9044,7 @@ async def list_hf_models(is_admin: bool = Depends(require_admin)):
                         _add_adapter(
                             child, child.name, repo_id=f"{subdir.name}/{child.name}"
                         )
-                    elif (child / "config.json").exists():
+                    elif (child / "config.json").exists() or _is_mistral_large5_folder(child):
                         _add_model(
                             child, child.name, repo_id=f"{subdir.name}/{child.name}"
                         )
@@ -9062,10 +9102,17 @@ async def list_hf_models(is_admin: bool = Depends(require_admin)):
     return {"models": models}
 
 
+def _is_mistral_large5_folder(path: Path) -> bool:
+    from ..patches.mistral_large5 import is_mistral_large5_dir
+
+    return is_mistral_large5_dir(path)
+
+
 def _is_listed_model_folder(path: Path) -> bool:
     """A folder /api/hf/models lists whole: a checkpoint, GGUF or LoRA adapter."""
     return (
         (path / "config.json").exists()
+        or _is_mistral_large5_folder(path)
         or gguf.is_gguf_folder(path)
         or is_adapter_dir(path)
     )
@@ -10473,7 +10520,7 @@ async def check_update(
         try:
             from packaging.version import Version
 
-            update_available = Version(latest) > Version(_omlx_version)
+            update_available = Version(latest) > parse_omlx_version(_omlx_version)
         except Exception:
             update_available = False
 
