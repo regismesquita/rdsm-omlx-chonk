@@ -1499,11 +1499,11 @@ def test_mtp_verify_multi_token_fast_paths_parity():
         clamped_relu2,
     )
 
-    # 1. Single-W-load multi-row bf16_fp32_linear (M = 2, 3, 4)
+    # 1. Unified single-shader multi-row bf16_fp32_linear (M = 2..6)
     for N, K in [(1280, 3072), (1283, 256)]:
         w = (mx.random.normal((N, K)) * 0.1).astype(mx.bfloat16)
         mx.eval(w)
-        for M in (2, 3, 4):
+        for M in (2, 3, 4, 5, 6):
             x = (mx.random.normal((1, M, K)) * 0.25).astype(mx.bfloat16)
             mx.eval(x)
             got = bf16_fp32_linear(x, w)
@@ -1533,7 +1533,7 @@ def test_mtp_verify_multi_token_fast_paths_parity():
         gdp.dt_bias = mx.random.normal((4,)) * 0.2
         mx.eval(gdp.parameters())
 
-        for B, T in [(1, 2), (1, 3), (1, 4), (2, 4)]:
+        for B, T in [(1, 2), (1, 3), (1, 4), (1, 5), (1, 6), (2, 4)]:
             x = (mx.random.normal((B, T, 256)) * 0.2).astype(mx.bfloat16)
             cs0 = (mx.random.normal((B, 3, gdp.conv_dim)) * 0.1).astype(mx.bfloat16)
             ss0 = (mx.random.normal((B, 4, 64, 128)) * 0.1).astype(mx.float32)
@@ -1582,7 +1582,7 @@ def test_mtp_verify_multi_token_fast_paths_parity():
     smlp.w2.scales = mx.random.randint(120, 125, smlp.w2.scales.shape, dtype=mx.uint8)
     mx.eval(smlp.parameters())
 
-    for T in (2, 3, 4):
+    for T in (1, 2, 3, 4, 5, 6):
         x = (mx.random.normal((1, T, L)) * 0.25).astype(mx.bfloat16)
         wts = (mx.random.uniform(0.05, 0.3, (1, T, top_k))).astype(mx.float32)
         index_cases = {
@@ -1633,7 +1633,7 @@ def test_mtp_verify_multi_token_fast_paths_parity():
         moe.experts.w2.scales = mx.random.randint(120, 124, moe.experts.w2.scales.shape, dtype=mx.uint8)
         mx.eval(moe.parameters())
 
-        for T in (2, 3, 4):
+        for T in (1, 2, 3, 4, 5, 6):
             ffn_in = (mx.random.normal((1, T, 128)) * 0.2).astype(mx.bfloat16)
             sc_in = (mx.random.normal((1, T, 128)) * 0.2).astype(mx.bfloat16)
             mx.eval(ffn_in, sc_in)

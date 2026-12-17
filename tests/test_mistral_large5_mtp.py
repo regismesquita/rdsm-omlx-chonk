@@ -1407,4 +1407,109 @@ def test_projection_free_gdp_rollback_95b_dims_exact_and_zero_proj(
     )
 
 
+# ---------------------------------------------------------------------------
+# 8. Lossless Draft-Only Quantization (Q4 Draft lm_head + Q8 MTP Linears)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("depth", [3, 4, 5])
+def test_lossless_fast_draft_q4_lm_head_and_q8_mtp_linears(depth: int) -> None:
+    """Verify draft-only Q4 lm_head + Q8 MTP linears leave target 100% untouched & greedy lossless."""
+    import mlx.nn as nn
+    from mlx_lm.generate import BatchGenerator
+
+    from omlx.patches.mistral_large5.model import MXFP4SwitchLinear
+    from omlx.patches.mistral_large5.mtp import _get_draft_lm_head
+
+    params = _make_mini_params(pattern="M-M*EMEM-", topk=12, mtp_topk=12, mxfp4=True)
+    prompt = [1, 10, 22, 35, 48, 59, 71, 83]
+    max_tokens = 18
+
+    def run_gen(model: Model) -> Tuple[List[int], Any]:
+        gen = BatchGenerator(
+            model,
+            sampler=lambda lp: mx.argmax(lp, axis=-1),
+            stop_tokens={2},
+            completion_batch_size=4,
+            max_tokens=max_tokens,
+        )
+        uids = gen.insert([prompt], max_tokens=[max_tokens])
+        uid = uids[0]
+        tokens: List[int] = []
+        mtp_state = None
+        try:
+            for _ in range(max_tokens + 32):
+                prompt_resps, gen_resps = gen.next()
+                gb = getattr(gen, "_generation_batch", None)
+                if gb is not None and getattr(gb, "_omlx_mtp_state", None) is not None:
+                    mtp_state = gb._omlx_mtp_state
+                if not prompt_resps and not gen_resps:
+                    break
+                for r in gen_resps:
+                    if r.uid == uid:
+                        tokens.append(int(r.token))
+        finally:
+            gen.close()
+        return tokens, mtp_state
+
+    model_off, _ = _build_patched_model(
+        params, mtp_enabled=False, dtype=mx.bfloat16, seed=4242
+    )
+    baseline_tokens, off_state = run_gen(model_off)
+    assert off_state is None
+    assert len(baseline_tokens) > 0
+
+    model_on, _ = _build_patched_model(
+        params, mtp_enabled=True, depth=depth, fixed=True, dtype=mx.bfloat16, seed=4242
+    )
+    # Opt in explicitly on tiny vocab=256 (engages automatically on real 95B vocab=262144)
+    model_on._omlx_mtp_fast_draft = True
+    orig_lm_head = model_on.lm_head
+    orig_lm_head_weight_id = id(model_on.lm_head.weight)
+
+    mtp_tokens, on_state = run_gen(model_on)
+
+    # 1. Target lm_head and target trunk MUST remain 100% untouched BF16 nn.Linear!
+    assert model_on.lm_head is orig_lm_head
+    assert type(model_on.lm_head) is nn.Linear
+    assert id(model_on.lm_head.weight) == orig_lm_head_weight_id
+    assert model_on.lm_head.weight.dtype == mx.bfloat16
+    assert type(model_on.model.embed_tokens) is nn.Embedding
+    for layer in model_on.layers:
+        if layer.is_moe:
+            assert type(layer.mlp.shared_experts.w1) is nn.Linear
+            assert type(layer.mlp.routed_expert_down_proj) is nn.Linear
+
+    # 2. Draft-only Q4 lm_head cached outside model.parameters()
+    draft_head = _get_draft_lm_head(model_on)
+    assert isinstance(draft_head, nn.QuantizedLinear)
+    assert draft_head.bits == 4
+    assert draft_head.group_size == 64
+    param_keys = {k for k, _ in tree_flatten(model_on.parameters())}
+    assert "lm_head.scales" not in param_keys
+
+    # 3. Draft-only MTP linears quantized to Q8 while sensitive layers & MXFP4 experts untouched
+    assert isinstance(model_on.mtp.eagle_linear, nn.QuantizedLinear)
+    assert model_on.mtp.eagle_linear.bits == 8
+    l0 = model_on.mtp.layers[0]
+    assert isinstance(l0.self_attn.wq, nn.QuantizedLinear)
+    assert isinstance(l0.self_attn.indexer.wq_b, nn.QuantizedLinear)
+    assert type(l0.self_attn.indexer.weights_proj) is nn.Linear
+    assert isinstance(l0.mlp.routed_expert_down_proj, nn.QuantizedLinear)
+    assert isinstance(l0.mlp.shared_experts.w1, nn.QuantizedLinear)
+    assert type(l0.mlp.gate) is nn.Linear
+    assert isinstance(l0.mlp.experts.w1, MXFP4SwitchLinear)
+    assert l0.mlp.experts.w1.mode == "mxfp4"
+
+    # 4. End-to-end 100% lossless greedy token identity!
+    assert on_state is not None
+    assert on_state.stats.cycles > 0
+    assert on_state.head_history_primed is True
+    assert mtp_tokens == baseline_tokens, (
+        f"Fast-draft depth={depth} greedy MTP diverged!\n"
+        f"MTP:  {mtp_tokens}\nBase: {baseline_tokens}"
+    )
+
+
+
 
