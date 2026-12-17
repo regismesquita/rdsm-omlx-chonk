@@ -2306,7 +2306,10 @@ def _parse_tool_calls_impl(
         cleaned_text = extract_thinking(cleaned_text, leading_only=True)[1].strip()
     else:
         cleaned_text = re.sub(
-            r"<think>.*?</think>", "", cleaned_text, flags=re.DOTALL
+            r"(?:<think>.*?</think>|\[THINK\].*?\[/THINK\])",
+            "",
+            cleaned_text,
+            flags=re.DOTALL,
         ).strip()
 
     bare_invoke = is_mimo_tool_template(getattr(tokenizer, "chat_template", None))

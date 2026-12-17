@@ -24,6 +24,11 @@ from ..patches.inkling2.loader import is_mlx_vlm_quantization, mlx_vlm_quantizat
 from ..patches.inkling2.loopcd import apply_loopcd
 from ..patches.inkling2.model import TextArgs
 from ..patches.kimi_k31 import apply_kimi_k31_patch
+from ..patches.mistral_large5 import (
+    MISTRAL_LARGE5_MODEL_TYPES,
+    is_mistral_large5_dir,
+    load_mistral_large5_config,
+)
 from ..patches.minicpm5_moe import apply_minicpm5_moe_patch
 from ..patches.mlx_vlm_chat_template_sandbox import apply_chat_template_sandbox_patch
 from ..patches.mlx_vlm_masked_scatter import apply_mlx_vlm_masked_scatter_patch
@@ -49,6 +54,7 @@ _RUNTIME_TEXT_PREFIX = "language_model.model."
 _MATERIALIZE_EVAL_CHUNK = 8
 
 _MLX_LM_LOAD_CONFIG_PATCHED = False
+_MLX_LM_LOAD_MODEL_PATCHED = False
 _vlm_trust_remote_code = ContextVar("omlx_vlm_trust_remote_code", default=False)
 
 _REMOTE_CODE_METADATA_PATTERNS = [
@@ -165,6 +171,8 @@ def preflight_text_remote_code(
 
 def lm_load_compat(path_or_repo: str, *, trust_remote_code: bool = False, **kwargs):
     """Forward the configured trust setting to the model and tokenizer loaders."""
+    _patch_mlx_lm_load_config()
+    _patch_mlx_lm_load_model()
     kwargs["tokenizer_config"] = {
         **(kwargs.get("tokenizer_config") or {}),
         "trust_remote_code": trust_remote_code,
@@ -175,7 +183,20 @@ def lm_load_compat(path_or_repo: str, *, trust_remote_code: bool = False, **kwar
         trust_remote_code=trust_remote_code,
     )
     from mlx_lm import load
-    return load(path_or_repo, trust_remote_code=trust_remote_code, **kwargs)
+
+    result = load(path_or_repo, trust_remote_code=trust_remote_code, **kwargs)
+    try:
+        local_path = Path(path_or_repo)
+        if local_path.is_dir() and is_mistral_large5_dir(local_path):
+            from ..patches.mistral_large5.tokenizer import (
+                configure_mistral_large5_tokenizer,
+            )
+
+            tokenizer = result[1]
+            configure_mistral_large5_tokenizer(tokenizer, local_path)
+    except Exception:
+        pass
+    return result
 
 
 def _add_glm5_next_nextn_quant_keys(cfg: dict, quant: dict) -> None:
@@ -552,7 +573,7 @@ def normalize_inkling2_expert_quant(cfg: dict) -> dict:
 
 
 def _patch_mlx_lm_load_config() -> None:
-    """Wrap ``mlx_lm.utils.load_config`` to expand per-layer quant keys."""
+    """Wrap ``mlx_lm.utils.load_config`` to expand per-layer quant keys and Mistral 5 params.json."""
     global _MLX_LM_LOAD_CONFIG_PATCHED
     if _MLX_LM_LOAD_CONFIG_PATCHED:
         return
@@ -565,6 +586,9 @@ def _patch_mlx_lm_load_config() -> None:
     _original = _lu.load_config
 
     def _patched(model_path, *args, **kwargs):
+        path = Path(model_path)
+        if not (path / "config.json").is_file() and is_mistral_large5_dir(path):
+            return load_mistral_large5_config(path)
         cfg = _original(model_path, *args, **kwargs)
         normalize_qwen35_text_config(cfg)
         normalize_hy_v3_rope_config(cfg)
@@ -583,6 +607,108 @@ def _patch_mlx_lm_load_config() -> None:
 
     _lu.load_config = _patched
     _MLX_LM_LOAD_CONFIG_PATCHED = True
+
+
+def _resolve_consolidated_weight_files(model_path: Path) -> list[Path]:
+    """Return Mistral-native consolidated safetensors shards when model*.safetensors are absent."""
+    sharded = sorted(model_path.glob("consolidated-*.safetensors"))
+    if sharded:
+        return sharded
+    single = model_path / "consolidated.safetensors"
+    if single.is_file():
+        return [single]
+    return []
+
+
+def _patch_mlx_lm_load_model() -> None:
+    """Wrap ``mlx_lm.utils.load_model`` so Mistral-native ``consolidated-*.safetensors`` load cleanly."""
+    global _MLX_LM_LOAD_MODEL_PATCHED
+    if _MLX_LM_LOAD_MODEL_PATCHED:
+        return
+
+    try:
+        import mlx_lm.utils as _lu
+    except ImportError:
+        return
+
+    _original_load_model = _lu.load_model
+
+    def _patched_load_model(
+        model_path,
+        lazy: bool = False,
+        strict: bool = True,
+        model_config: dict[str, Any] | None = None,
+        get_model_classes=None,
+        trust_remote_code: bool = False,
+    ):
+        path = Path(model_path)
+        if list(path.glob("model*.safetensors")):
+            kwargs: dict[str, Any] = {
+                "lazy": lazy,
+                "strict": strict,
+                "model_config": model_config,
+                "trust_remote_code": trust_remote_code,
+            }
+            if get_model_classes is not None:
+                kwargs["get_model_classes"] = get_model_classes
+            return _original_load_model(path, **kwargs)
+
+        weight_files = _resolve_consolidated_weight_files(path)
+        if not weight_files:
+            kwargs = {
+                "lazy": lazy,
+                "strict": strict,
+                "model_config": model_config,
+                "trust_remote_code": trust_remote_code,
+            }
+            if get_model_classes is not None:
+                kwargs["get_model_classes"] = get_model_classes
+            return _original_load_model(path, **kwargs)
+
+        config = _lu.load_config(path)
+        if model_config is not None:
+            config.update(model_config)
+
+        weights: dict[str, Any] = {}
+        for wf in weight_files:
+            weights.update(mx.load(str(wf)))
+
+        resolve_classes = get_model_classes or _lu._get_classes
+        model_class, model_args_class = resolve_classes(config=config)
+        model_args = model_args_class.from_dict(config)
+        model = model_class(model_args)
+
+        if hasattr(model, "sanitize"):
+            weights = model.sanitize(weights)
+
+        quantization = config.get("quantization")
+        if isinstance(quantization, dict):
+
+            def class_predicate(p, m):
+                if p in quantization:
+                    return quantization[p]
+                if not hasattr(m, "to_quantized"):
+                    return False
+                if f"{p}.scales" not in weights:
+                    return False
+                return _lu.infer_quant_config(p, m, weights)
+
+            nn.quantize(
+                model,
+                group_size=quantization["group_size"],
+                bits=quantization["bits"],
+                mode=quantization.get("mode", "affine"),
+                class_predicate=class_predicate,
+            )
+
+        model.eval()
+        model.load_weights(list(weights.items()), strict=strict)
+        if not lazy:
+            mx.eval(model.parameters())
+        return model, config
+
+    _lu.load_model = _patched_load_model
+    _MLX_LM_LOAD_MODEL_PATCHED = True
 
 
 def _checkpoint_has_t5_weights(model_path: str | Path) -> bool:
@@ -617,9 +743,12 @@ def _checkpoint_has_t5_weights(model_path: str | Path) -> bool:
 
 def _config_model_type(model_path: str | Path) -> str | None:
     """The checkpoint's declared ``model_type``, or None when unreadable."""
+    path = Path(model_path)
     try:
-        config = json.loads((Path(model_path) / "config.json").read_text())
+        config = json.loads((path / "config.json").read_text())
     except (OSError, ValueError):
+        if is_mistral_large5_dir(path):
+            return "mistral_large5"
         return None
     value = config.get("model_type") if isinstance(config, dict) else None
     return value if isinstance(value, str) else None
@@ -728,6 +857,7 @@ def maybe_apply_pre_load_patches(
             set_mtp_attach_enabled(has_mtp_weights)
 
     _patch_mlx_lm_load_config()
+    _patch_mlx_lm_load_model()
 
     # Machine-conditioned, model-independent: reroute sorted gather_qmm
     # around the defective M5 NAX kernels (issue #2267). Install is cheap
@@ -758,16 +888,29 @@ def maybe_apply_pre_load_patches(
     apply_qwen35_yarn_patch()
     set_context_window(model_name, getattr(model_settings, "max_context_window", None))
 
-    config_path = Path(model_name) / "config.json"
+    model_path = Path(model_name)
+    config_path = model_path / "config.json"
     if not config_path.exists():
-        return
-    try:
-        config = json.loads(config_path.read_text())
-    except Exception as e:
-        logger.debug(
-            "Could not read %s for pre-load patch dispatch: %s", config_path, e
-        )
-        return
+        if is_mistral_large5_dir(model_path):
+            try:
+                config = load_mistral_large5_config(model_path)
+            except Exception as e:
+                logger.debug(
+                    "Could not read mistral_large5 params.json in %s: %s",
+                    model_path,
+                    e,
+                )
+                return
+        else:
+            return
+    else:
+        try:
+            config = json.loads(config_path.read_text())
+        except Exception as e:
+            logger.debug(
+                "Could not read %s for pre-load patch dispatch: %s", config_path, e
+            )
+            return
 
     normalize_qwen35_text_config(config)
     require_native(config)
@@ -883,6 +1026,18 @@ def maybe_apply_pre_load_patches(
 
         if apply_laguna_patch():
             logger.info("Laguna pre-load patch applied for %s", model_name)
+
+    if (
+        model_type in MISTRAL_LARGE5_MODEL_TYPES
+        or (
+            isinstance(config.get("text_config"), dict)
+            and config["text_config"].get("model_type") in MISTRAL_LARGE5_MODEL_TYPES
+        )
+    ):
+        from ..patches.mistral_large5 import apply_mistral_large5_patch
+
+        if apply_mistral_large5_patch():
+            logger.info("Mistral 5 / NemoChonk pre-load patch applied for %s", model_name)
 
     if model_type == "k2_horizon":
         from ..patches.k2_horizon import apply_k2_horizon_patch
@@ -1160,6 +1315,9 @@ def maybe_apply_pre_load_patches(
                 # DSpark drafts a whole dspark_block_size block per cycle.
                 block = (text_config or config).get("dspark_block_size")
                 set_mtp_depth(int(block) if block else 3)
+            elif model_type in MISTRAL_LARGE5_MODEL_TYPES:
+                # NemoChonk / Mistral 5 ships a depth-3 sequential MTP head.
+                set_mtp_depth(int(config.get("mtp_depth", 3) or 3))
             else:
                 set_mtp_depth(3)
             if mtp_enabled:
@@ -1370,11 +1528,17 @@ def _has_mtp_heads(config: dict) -> bool:
     mtp_cfg = config.get("mtp_config") or {}
     if int(mtp_cfg.get("num_nextn_predict_layers", 0) or 0) > 0:
         return True
+    # Mistral 5 / NemoChonk nests MTP metadata under top-level `mtp`.
+    mtp_dict = config.get("mtp")
+    if isinstance(mtp_dict, dict) and int(mtp_dict.get("n_layers", 0) or 0) > 0:
+        return True
     return False
 
 
 _MTP_WEIGHT_PREFIXES = (
     "mtp.",
+    "mtp_layers.",
+    "mtp_linear.",
     "language_model.mtp.",
     "model.mtp.",
     "model.language_model.mtp.",
@@ -1434,17 +1598,21 @@ def _checkpoint_weight_prefix(
     if not p.is_dir():
         return None
 
-    index_path = p / "model.safetensors.index.json"
-    if index_path.exists():
-        try:
-            data = json.loads(index_path.read_text())
-            weight_map = data.get("weight_map") or {}
-            for prefix in prefixes:
-                if any(key.startswith(prefix) for key in weight_map):
-                    return prefix
-            return None
-        except Exception as e:
-            logger.debug("Failed to read %s for mtp weight scan: %s", index_path, e)
+    for index_name in (
+        "model.safetensors.index.json",
+        "consolidated.safetensors.index.json",
+    ):
+        index_path = p / index_name
+        if index_path.exists():
+            try:
+                data = json.loads(index_path.read_text())
+                weight_map = data.get("weight_map") or {}
+                for prefix in prefixes:
+                    if any(key.startswith(prefix) for key in weight_map):
+                        return prefix
+                return None
+            except Exception as e:
+                logger.debug("Failed to read %s for mtp weight scan: %s", index_path, e)
 
     shards = sorted(p.glob("*.safetensors"))
     if not shards:
@@ -1606,6 +1774,7 @@ def _is_mtp_compatible(config: dict, model_type: str | None) -> bool:
         or model_type in ("bailing_hybrid", LING_VL_MODEL_TYPE)
         or model_type in ("hy_v4_vl", "hy_v4_flash")
         or model_type == "ernie5_5_moe"
+        or model_type in MISTRAL_LARGE5_MODEL_TYPES
     )
 
 
@@ -1615,8 +1784,15 @@ def lightning_mtp_supported(model_path: str | Path) -> bool:
     Same gates as the admin toggle: not paroquant, MTP heads on a supported
     model type (Qwen4-Exp uses its own runtime), and MTP tensors in the weights.
     """
+    path = Path(model_path)
+    cfg_file = path / "config.json"
     try:
-        config = json.loads((Path(model_path) / "config.json").read_text())
+        if cfg_file.is_file():
+            config = json.loads(cfg_file.read_text())
+        elif is_mistral_large5_dir(path):
+            config = load_mistral_large5_config(path)
+        else:
+            return False
     except (OSError, ValueError):
         return False
     if not isinstance(config, dict):

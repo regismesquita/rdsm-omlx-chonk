@@ -93,6 +93,7 @@ from .model_settings import (
 )
 from .oqh.format import is_oqh_checkpoint
 from .patches.ernie5_5.loading import draft_head_bytes as ernie5_5_draft_head_bytes
+from .patches.mistral_large5 import is_mistral_large5_dir, load_mistral_large5_config
 from .patches.inkling2 import INKLING2_MODEL_TYPES
 from .patches.inkling2.dspark import (
     bundled_inkling2_dspark_path,
@@ -1914,7 +1915,8 @@ class EnginePool:
 
         path = Path(model_path).expanduser().resolve()
         config_path = path / "config.json"
-        if not path.is_dir() or not config_path.is_file():
+        has_native_ml5 = not config_path.is_file() and is_mistral_large5_dir(path)
+        if not path.is_dir() or (not config_path.is_file() and not has_native_ml5):
             raise ModelNotFoundError(model_path, list(self._entries.keys()))
         if estimated_size <= 0:
             raise ValueError("cluster model estimated size must be positive")
@@ -1936,8 +1938,11 @@ class EnginePool:
             return model_id, False
 
         try:
-            config = json.loads(config_path.read_text())
-        except (OSError, json.JSONDecodeError) as exc:
+            if has_native_ml5:
+                config = load_mistral_large5_config(path)
+            else:
+                config = json.loads(config_path.read_text())
+        except (OSError, ValueError) as exc:
             raise ValueError(f"cluster model config is unreadable: {exc}") from exc
         if not isinstance(config, dict):
             raise ValueError("cluster model config.json must contain an object")
@@ -2043,7 +2048,10 @@ class EnginePool:
         source = entry.source_path
         if (
             model_path.exists()
-            and (model_path / "config.json").exists()
+            and (
+                (model_path / "config.json").exists()
+                or is_mistral_large5_dir(model_path)
+            )
             and (source is None or Path(source).exists())
         ):
             return

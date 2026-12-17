@@ -1455,6 +1455,7 @@ _KNOWN_SLICEABLE_CACHE_TYPES = frozenset(
         "BatchAffine8KVCache",
         "ChunkedKVCache",
         "MiniMaxM3KVCache",
+        "DSAKVCache",
         # Both QSA handlers support block slicing, so their growing KV and
         # index state must not be copied into every boundary snapshot.
         "QSAKVCache",
@@ -4396,7 +4397,12 @@ class Scheduler:
                 "BatchAffine8KVCache",
             ):
                 return True
-            if class_name in ("MiniMaxM3KVCache", "MiniMaxM3BatchKVCache"):
+            if class_name in (
+                "MiniMaxM3KVCache",
+                "MiniMaxM3BatchKVCache",
+                "DSAKVCache",
+                "BatchDSAKVCache",
+            ):
                 return False
             if isinstance(c, (CacheList, _vlm_cache.CacheList)):
                 # A KVCache member inside a CacheList converts fine at

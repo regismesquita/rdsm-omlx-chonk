@@ -63,7 +63,15 @@ def transformers_engine_problem(
     path = Path(model_path)
     if not any(path.glob("*.safetensors")) and not any(path.glob("pytorch_model*.bin")):
         return "The Transformers engine needs safetensors or PyTorch weight files"
-    config = json.loads((path / "config.json").read_text())
+    config_path = path / "config.json"
+    if not config_path.is_file():
+        return "The Transformers engine requires a Hugging Face config.json"
+    try:
+        config = json.loads(config_path.read_text())
+    except (OSError, ValueError):
+        return "The Transformers engine could not read config.json"
+    if not isinstance(config, dict):
+        return "The Transformers engine could not parse config.json"
     quantization = config.get("quantization_config") or config.get("quantization")
     if quantization and "quant_method" not in quantization:
         return (
@@ -91,7 +99,12 @@ def record_mps_memory() -> None:
 def transformers_engine_note(model_path: str) -> str:
     """A caveat to show next to the Transformers engine for the model at
     ``model_path``; empty when there is none."""
-    config = json.loads((Path(model_path) / "config.json").read_text())
+    try:
+        config = json.loads((Path(model_path) / "config.json").read_text())
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(config, dict):
+        return ""
     if "minimax" in _config_model_types(config):
         return (
             "Transformers serves this model, but continuing a cached prompt runs "

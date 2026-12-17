@@ -136,6 +136,13 @@ def apply_mlx_lm_mtp_patch() -> bool:
         logger.debug("nemotron_h MTP patch did not apply (likely import error)")
     elif not nemotron_h_chain.apply():
         logger.debug("nemotron_h MTP chain patch did not apply")
+    try:
+        from ..mistral_large5 import mtp as mistral_large5_mtp
+
+        if not mistral_large5_mtp.apply():
+            logger.debug("mistral_large5 MTP patch did not apply (likely missing base patch)")
+    except Exception:
+        logger.debug("mistral_large5 MTP patch import failed", exc_info=True)
     if not batch_generator.apply():
         logger.warning(
             "BatchGenerator MTP dispatch patch failed; MTP path will be inactive"

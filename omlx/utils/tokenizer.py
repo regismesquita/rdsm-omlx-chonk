@@ -569,6 +569,16 @@ def _is_k2_horizon_model(model_name: str) -> bool:
     return config is not None and config.get("model_type") == "k2_horizon"
 
 
+def _is_mistral_large5_model(model_name: str) -> bool:
+    """Return True for a local Mistral 5 / NemoChonk checkpoint."""
+    try:
+        from ..patches.mistral_large5 import is_mistral_large5_dir
+
+        return is_mistral_large5_dir(Path(model_name))
+    except Exception:
+        return False
+
+
 def _is_mistral_common_model(model_name: str) -> bool:
     """True for local model dirs transformers would route to MistralCommonBackend.
 
@@ -627,6 +637,18 @@ def get_tokenizer_config(
         # Register IFM markers that mlx-lm's parser detection does not recognize.
         config.setdefault("tool_parser_type", "k2_horizon")
         logger.debug("K2 Horizon detected: setting tool_parser_type to k2_horizon")
+
+    if _is_mistral_large5_model(model_name):
+        from ..patches.mistral_large5.tokenizer import (
+            get_mistral_large5_tokenizer_kwargs,
+        )
+
+        for key, value in get_mistral_large5_tokenizer_kwargs(model_name).items():
+            config.setdefault(key, value)
+        logger.debug(
+            "Mistral 5 / NemoChonk detected: applying Tekken v15 tokenizer defaults "
+            "and mistral_large5 tool parser"
+        )
 
     if _is_mistral_common_model(model_name):
         # MistralCommonBackend renders chat templates whose output cannot be

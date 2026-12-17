@@ -5349,6 +5349,14 @@ def _build_model_sanitizer(
             except Exception as patch_err:
                 logger.warning(f"bailing_hybrid patch not applied: {patch_err}")
 
+        if config.get("model_type") in {"mistral_large5", "nemochonk", "nemochonk_text"}:
+            try:
+                from omlx.patches.mistral_large5 import apply_mistral_large5_patch
+
+                apply_mistral_large5_patch()
+            except Exception as patch_err:
+                logger.warning(f"mistral_large5 patch not applied: {patch_err}")
+
         if config.get("model_type") == LING_VL_MODEL_TYPE:
             apply_ling_vl_patch()
 
