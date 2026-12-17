@@ -854,6 +854,16 @@ def detect_model_type(model_path: Path) -> ModelType:
         if has_mimo_vision:
             logger.info("%s detected with MiMo omnimodal vision sidecar", model_type)
             return "vlm"
+        if normalized_type in MISTRAL_LARGE5_MODEL_TYPES:
+            from .patches.mistral_large5.config import has_mistral_large5_vision
+
+            if has_mistral_large5_vision(model_path):
+                logger.info(
+                    "%s detected with Pixtral vision weights; using VLM engine",
+                    model_type,
+                )
+                return "vlm"
+            return "llm"
         if _has_vision_subconfig(config):
             logger.warning(
                 "%s carries multimodal configuration, but no supported vision "

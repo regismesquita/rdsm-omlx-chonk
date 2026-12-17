@@ -478,7 +478,7 @@ def test_real_nemochonk_tekken_v15_and_params_readonly() -> None:
     assert cfg["hidden_size"] == 3072
     assert cfg["max_position_embeddings"] == 1048576
     assert "quantization" not in cfg
-    assert detect_model_type(REAL_NEMOCHONK_DIR) == "llm"
+    assert detect_model_type(REAL_NEMOCHONK_DIR) == "vlm"
     assert detect_thinking_default(REAL_NEMOCHONK_DIR) is True
     assert detect_reasoning_effort(REAL_NEMOCHONK_DIR) == ["low", "high", "max"]
 
@@ -765,3 +765,163 @@ def test_native_reasoning_continue_final_and_mid_system() -> None:
     assert normal.endswith("partial</s>")
     assert cont.endswith("partial")
     assert normal == cont + "</s>"
+
+
+def test_vlm_dual_routing_registration_and_adapter_multimodal_prefill(
+    tmp_path: Path,
+) -> None:
+    import sys
+
+    from mlx_vlm import prompt_utils
+    from PIL import Image
+
+    from omlx.engine.vlm import _read_config_model_type
+    from omlx.models.vlm import _SKIP_LOGITS_MODEL_TYPES, VLMModelAdapter
+    from omlx.patches.mistral_large5 import (
+        ModelArgs,
+        apply_mistral_large5_patch,
+        has_mistral_large5_vision,
+        normalize_params_dict,
+    )
+    from omlx.patches.mistral_large5.vision import MistralLarge5VLMModel
+
+    apply_mistral_large5_patch()
+    assert "mlx_vlm.models.mistral_large5" in sys.modules
+    assert (
+        prompt_utils.MODEL_CONFIG.get("mistral_large5")
+        == prompt_utils.MessageFormat.LIST_WITH_IMAGE_FIRST
+    )
+    assert "mistral_large5" in _SKIP_LOGITS_MODEL_TYPES
+
+    # 1. Dual routing: partial vision stub -> llm; complete vision weights -> vlm
+    stub_dir = _make_native_checkpoint(tmp_path / "stub", write_shards=(1, 2))
+    params_with_vis = _sample_params_json()
+    params_with_vis["vision_encoder"] = {
+        "image_token_id": 10,
+        "image_break_token_id": 12,
+        "image_end_token_id": 13,
+        "intermediate_size": 128,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 2,
+        "mm_projector_id": "patch_merge",
+        "spatial_merge_size": 2,
+        "hidden_size": 64,
+        "num_channels": 3,
+        "image_size": 56,
+        "max_image_size": 56,
+        "patch_size": 14,
+        "rope_theta": 10000.0,
+        "add_pre_mm_projector_layer_norm": True,
+        "adapter_bias": False,
+        "projector_gelu_tanh_approximate": True,
+    }
+    (stub_dir / "params.json").write_text(
+        json.dumps(params_with_vis), encoding="utf-8"
+    )
+    assert has_mistral_large5_vision(stub_dir) is False
+    assert detect_model_type(stub_dir) == "llm"
+    assert _read_config_model_type(stub_dir) == "mistral_large5"
+
+    vlm_dir = _make_native_checkpoint(tmp_path / "full_vlm", write_shards=(1, 2))
+    (vlm_dir / "params.json").write_text(
+        json.dumps(params_with_vis), encoding="utf-8"
+    )
+    full_idx = json.loads((vlm_dir / "consolidated.safetensors.index.json").read_text())
+    full_idx["weight_map"]["vision_encoder.patch_conv.weight"] = (
+        "consolidated-00001-of-00002.safetensors"
+    )
+    full_idx["weight_map"]["vision_encoder.transformer.layers.0.attention.wq.weight"] = (
+        "consolidated-00001-of-00002.safetensors"
+    )
+    (vlm_dir / "consolidated.safetensors.index.json").write_text(
+        json.dumps(full_idx), encoding="utf-8"
+    )
+    assert has_mistral_large5_vision(vlm_dir) is True
+    assert detect_model_type(vlm_dir) == "vlm"
+
+    # 2. VLMModelAdapter multimodal prefill + VisionFeatureSSDCache + skip_lm_head + decode
+    cfg_dict = normalize_params_dict(params_with_vis)
+    cfg_dict["experts_mxfp4"] = False
+    vlm_model = MistralLarge5VLMModel(ModelArgs.from_dict(cfg_dict))
+    adapter = VLMModelAdapter(vlm_model)
+    assert adapter.model_type == "mistral_large5"
+    assert adapter.supports_skip_lm_head is True
+
+    # 56x56 image with patch=14, merge=2 -> 2x2 = 4 [IMG] tokens
+    pixel_values = mx.zeros((1, 3, 56, 56), dtype=mx.bfloat16)
+    image_sizes = mx.array([[56, 56]], dtype=mx.int32)
+    input_ids = mx.array([[1, 3, 10, 10, 12, 10, 10, 13, 42, 4]], dtype=mx.int32)
+
+    img_feats = vlm_model.encode_images(pixel_values, image_sizes=image_sizes)
+    emb_direct = adapter.get_input_embeddings(
+        input_ids, pixel_values, image_sizes=image_sizes
+    )
+    emb_cached = adapter.get_input_embeddings(
+        input_ids,
+        pixel_values,
+        image_sizes=image_sizes,
+        cached_image_features=img_feats,
+    )
+    mx.eval(img_feats, emb_direct.inputs_embeds, emb_cached.inputs_embeds)
+    assert img_feats.shape == (4, cfg_dict["hidden_size"])
+    assert mx.array_equal(emb_direct.inputs_embeds, emb_cached.inputs_embeds)
+
+    cache = adapter.make_cache()
+    # Intermediate cache-only chunk skips lm_head
+    skip_out = adapter(
+        input_ids[:, :6],
+        cache=cache,
+        skip_lm_head=True,
+        inputs_embeds=emb_direct.inputs_embeds[:, :6, :],
+    )
+    # Final prefill chunk computes vocab logits
+    logits = adapter(
+        input_ids[:, 6:],
+        cache=cache,
+        inputs_embeds=emb_direct.inputs_embeds[:, 6:, :],
+    )
+    # Subsequent T=1 text decode
+    next_id = mx.argmax(logits[:, -1:, :], axis=-1).astype(mx.int32)
+    dec_logits = adapter(next_id, cache=cache)
+    mx.eval(skip_out, logits, dec_logits)
+    assert skip_out.shape == (1, 6, cfg_dict["hidden_size"])
+    assert logits.shape == (1, 4, cfg_dict["vocab_size"])
+    assert dec_logits.shape == (1, 1, cfg_dict["vocab_size"])
+
+    # 3. Processor [IMG] expansion & TekkenStreamingDetokenizer on real tekken.json (if present)
+    if (REAL_NEMOCHONK_DIR / "tekken.json").is_file():
+        from mlx_vlm.utils import prepare_inputs
+
+        from omlx.patches.mistral_large5.processing import (
+            load_mistral_large5_processor,
+        )
+        from omlx.utils.tokenizer import create_streaming_detokenizer
+
+        proc = load_mistral_large5_processor(REAL_NEMOCHONK_DIR)
+        msgs = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image"},
+                    {"type": "text", "text": "What is in this image?"},
+                ],
+            }
+        ]
+        prompt = proc.tokenizer.apply_chat_template(
+            msgs, tokenize=False, add_generation_prompt=True
+        )
+        assert "[IMG]" in prompt
+        img = Image.new("RGB", (56, 84), color=(10, 20, 30))
+        prep = prepare_inputs(proc, images=[img], prompts=[prompt])
+        ids = prep["input_ids"][0].tolist()
+        # 84x56 -> 3x2 merged grid -> 6 [IMG], 2 [IMG_BREAK], 1 [IMG_END]
+        assert ids.count(10) == 6
+        assert ids.count(12) == 2
+        assert ids.count(13) == 1
+        assert prep["pixel_values"].shape == (1, 3, 84, 56)
+
+        d1 = create_streaming_detokenizer(proc.tokenizer, REAL_NEMOCHONK_DIR)
+        d2 = create_streaming_detokenizer(proc.tokenizer, REAL_NEMOCHONK_DIR)
+        assert isinstance(d1, TekkenStreamingDetokenizer)
+        assert isinstance(d2, TekkenStreamingDetokenizer)
+        assert d1 is not d2

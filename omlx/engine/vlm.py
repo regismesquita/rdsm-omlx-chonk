@@ -200,7 +200,14 @@ MINIMAX_M3_VL_MODEL_TYPE = "minimax_m3_vl"
 MINIMAX_M3_MODEL_TYPES = {"minimax_m3", MINIMAX_M3_VL_MODEL_TYPE}
 # mlx-vlm's Gemma4Processor.apply_chat_template renders the messages again. It
 # moves audio markers to the last user turn and prints list system content.
-TOKENIZER_CHAT_TEMPLATE_MODEL_TYPES = {"gemma4", "gemma4_unified", "diffusion_gemma"}
+TOKENIZER_CHAT_TEMPLATE_MODEL_TYPES = {
+    "gemma4",
+    "gemma4_unified",
+    "diffusion_gemma",
+    "mistral_large5",
+    "nemochonk",
+    "nemochonk_text",
+}
 
 DIFFUSION_PREFILL_STEP_SIZE = 2048
 
@@ -236,8 +243,13 @@ OCR_MODEL_GENERATION_DEFAULTS: Dict[str, Dict[str, Any]] = {
 
 
 def _read_config_model_type(model_path: str | Path) -> str | None:
-    config_path = Path(model_path) / "config.json"
+    path = Path(model_path)
+    config_path = path / "config.json"
     if not config_path.exists():
+        from ..patches.mistral_large5.config import is_mistral_large5_dir
+
+        if is_mistral_large5_dir(path):
+            return "mistral_large5"
         return None
     try:
         data = json.loads(config_path.read_text())
@@ -2269,6 +2281,18 @@ class VLMBatchedEngine(BaseEngine):
                         ),
                         trust_remote_code=self._trust_remote_code,
                     )
+                if model_type in {"mistral_large5", "nemochonk", "nemochonk_text"}:
+                    from ..patches.mistral_large5.processing import (
+                        load_vlm as load_mistral_large5_vlm,
+                    )
+
+                    return load_mistral_large5_vlm(
+                        self._model_name,
+                        lazy=getattr(
+                            self._model_settings, "moe_expert_offload_enabled", False
+                        ),
+                        trust_remote_code=self._trust_remote_code,
+                    )
                 if model_type in INKLING2_MODEL_TYPES:
                     loaded = inkling2_vlm.load(
                         self._model_name,
@@ -3253,6 +3277,20 @@ class VLMBatchedEngine(BaseEngine):
             {"model_type": self.model_type} if self.model_type else None,
         ):
             logger.info("VLM tool calling enabled: parser=minimax_m3")
+            return
+
+        if self.model_type in {"mistral_large5", "nemochonk", "nemochonk_text"}:
+            from ..patches.mistral_large5.tokenizer import (
+                parse_tool_call as parse_ml5_tool_call,
+                tool_call_end as ml5_tool_call_end,
+                tool_call_start as ml5_tool_call_start,
+            )
+
+            tokenizer.has_tool_calling = True
+            tokenizer.tool_call_start = ml5_tool_call_start
+            tokenizer.tool_call_end = ml5_tool_call_end
+            tokenizer.tool_parser = parse_ml5_tool_call
+            logger.info("VLM tool calling enabled: parser=mistral_large5")
             return
 
         # Prefer mlx_vlm.tools.parsers (superset; knows about Gemma4 etc.)

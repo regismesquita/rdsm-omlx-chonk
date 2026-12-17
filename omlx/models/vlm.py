@@ -81,7 +81,17 @@ def restore_bonsai_quantized_modules(model: nn.Module) -> int:
 
 # Language models whose forward accepts ``skip_logits`` for cache-only prefill.
 _SKIP_LOGITS_MODEL_TYPES = (
-    frozenset({"hy_v4_vl", "hy_v4_flash", "ernie5_5_moe", "deepseek_v41"})
+    frozenset(
+        {
+            "hy_v4_vl",
+            "hy_v4_flash",
+            "ernie5_5_moe",
+            "deepseek_v41",
+            "mistral_large5",
+            "nemochonk",
+            "nemochonk_text",
+        }
+    )
     | QWEN4_EXP_MODEL_TYPES
 )
 

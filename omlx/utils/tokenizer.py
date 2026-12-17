@@ -484,6 +484,18 @@ def create_streaming_detokenizer(
     raw VLM/DFlash tokenizers may not.  In that case, mirror mlx-lm's
     tokenizer.json decoder detection before falling back to the naive decoder.
     """
+    if model_path is not None and _is_mistral_large5_model(str(model_path)):
+        try:
+            from ..patches.mistral_large5.tokenizer import TekkenStreamingDetokenizer
+
+            return _fresh_detokenizer(
+                tokenizer,
+                "tekken-v15",
+                lambda: TekkenStreamingDetokenizer(tokenizer, model_path),
+            )
+        except Exception as exc:
+            logger.debug("Failed to create TekkenStreamingDetokenizer: %s", exc)
+
     tokenizer_file = _find_tokenizer_json(tokenizer, model_path)
     if tokenizer_file is not None and _is_misconverted_unlimited_ocr_tokenizer(
         str(tokenizer_file)

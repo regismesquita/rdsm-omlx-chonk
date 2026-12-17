@@ -1511,5 +1511,309 @@ def test_lossless_fast_draft_q4_lm_head_and_q8_mtp_linears(depth: int) -> None:
     )
 
 
+# ---------------------------------------------------------------------------
+# 9. VLMModelAdapter Multimodal + Text-Only Lossless Lightning MTP Integration
+# ---------------------------------------------------------------------------
+
+
+def test_mlx_vlm_mtp_runtime_patch_scoped_for_mistral_large5() -> None:
+    """Verify mistral_large5/nemochonk never trigger the unscoped mlx_vlm_mtp sweep."""
+    from omlx.patches.mlx_vlm_mtp import (
+        _RUNTIME_PATCHES_BY_TYPE,
+        _patches_for,
+        apply_mlx_vlm_mtp_runtime_patch,
+    )
+
+    for mt in ("mistral_large5", "nemochonk", "nemochonk_text"):
+        assert _patches_for(mt, _RUNTIME_PATCHES_BY_TYPE, "runtime") == ()
+        assert apply_mlx_vlm_mtp_runtime_patch(mt) is False
+
+
+def test_model_call_inputs_embeds_and_skip_logits_with_mtp() -> None:
+    """Verify wrapped Model.__call__ supports inputs_embeds alias and skip_logits=True."""
+    params = _make_mini_params(pattern="M-M*EMEM-", topk=12, mtp_topk=12, mxfp4=True)
+    model, _ = _build_patched_model(
+        params, mtp_enabled=True, depth=3, dtype=mx.bfloat16, seed=5150
+    )
+
+    prompt = mx.array([[1, 10, 10, 12, 10, 13, 42, 7]], dtype=mx.int32)
+    embeds = model.model.embed_tokens(prompt)
+    mx.eval(embeds)
+
+    # 1. inputs_embeds produces identical logits to input_embeddings and token IDs
+    c_tok = model.make_cache()
+    c_emb = model.make_cache()
+    logits_tok = model(prompt, cache=c_tok)
+    logits_emb = model(None, cache=c_emb, inputs_embeds=embeds)
+    mx.eval(logits_tok, logits_emb)
+    np.testing.assert_allclose(
+        np.array(logits_emb), np.array(logits_tok), atol=1e-4, rtol=1e-4
+    )
+
+    # 2. skip_logits=True skips trunk lm_head while keeping hidden states, cache & priming exact
+    c_skip = model.make_cache()
+    proj_shapes: List[Tuple[int, ...]] = []
+    orig_proj = model.project_logits
+
+    def recording_proj(h):
+        proj_shapes.append(tuple(h.shape))
+        return orig_proj(h)
+
+    model.project_logits = recording_proj
+    h_chunk1 = model(prompt[:, :4], cache=c_skip, skip_logits=True)
+    mx.eval(h_chunk1)
+    assert h_chunk1.shape == (1, 4, params["dim"])
+    # Trunk did NOT project the 4-token chunk (only prompt_priming built a lazy 1-token mtp_forward call)
+    assert (1, 4, params["dim"]) not in proj_shapes
+
+    proj_shapes.clear()
+    logits_chunk2 = model(prompt[:, 4:], cache=c_skip, skip_logits=False)
+    mx.eval(logits_chunk2)
+    assert (1, 4, params["dim"]) in proj_shapes
+    np.testing.assert_allclose(
+        np.array(logits_chunk2), np.array(logits_tok[:, 4:, :]), atol=2e-2, rtol=2e-2
+    )
+
+    # 3. With inputs_embeds + skip_logits=True, zero calls to project_logits occur at all
+    proj_shapes.clear()
+    c_emb_skip = model.make_cache()
+    h_emb1 = model(None, cache=c_emb_skip, inputs_embeds=embeds[:, :4, :], skip_logits=True)
+    mx.eval(h_emb1)
+    assert h_emb1.shape == (1, 4, params["dim"])
+    assert proj_shapes == []
+
+
+def test_vlm_model_adapter_multimodal_and_text_lossless_mtp() -> None:
+    """Verify VLMModelAdapter runs lossless depth-3 MTP on both multimodal ([IMG]) and text prompts."""
+    from mlx_lm.generate import BatchGenerator
+
+    from omlx.models.vlm import VLMModelAdapter
+
+    params = _make_mini_params(pattern="M-M*EMEM-", topk=12, mtp_topk=12, mxfp4=True)
+    D = params["dim"]
+    max_tokens = 16
+
+    class _MiniVLMWrapper:
+        """Minimal VLM container matching MistralLarge5VLMModel's VLMModelAdapter contract."""
+
+        def __init__(self, lang: Model, img_features: mx.array) -> None:
+            self.language_model = lang
+            self.config = SimpleNamespace(
+                model_type="mistral_large5",
+                image_token_index=10,
+                text_config=SimpleNamespace(model_type="mistral_large5"),
+            )
+            self._img_features = img_features
+
+        def get_input_embeddings(self, input_ids: mx.array, pixel_values=None, **kwargs):
+            del pixel_values, kwargs
+            embeds = self.language_model.model.embed_tokens(input_ids)
+            # Replace [IMG] (id=10) positions with synthetic vision features
+            mask = (input_ids == 10)[..., None]
+            # Broadcast deterministic vision feature pattern into [IMG] slots
+            img_row = self._img_features[: input_ids.shape[1]][None, :, :]
+            merged = mx.where(mask, img_row, embeds)
+            return SimpleNamespace(inputs_embeds=merged)
+
+        def make_cache(self):
+            return self.language_model.make_cache()
+
+        @property
+        def layers(self):
+            return self.language_model.layers
+
+    mx.random.seed(777)
+    # Prompt containing [IMG]=10, [IMG_BREAK]=12, [IMG_END]=13 plus text tokens
+    mm_prompt = [1, 3, 10, 10, 12, 10, 10, 13, 42, 55, 67, 4]
+    text_prompt = [1, 3, 22, 35, 48, 59, 71, 83, 91, 4]
+    synth_img_feats = (mx.random.normal((len(mm_prompt), D)) * 0.15).astype(mx.bfloat16)
+    mx.eval(synth_img_feats)
+
+    def run_vlm_gen(
+        adapter: VLMModelAdapter,
+        prompt_ids: List[int],
+        *,
+        multimodal: bool,
+    ) -> Tuple[List[int], Any]:
+        if multimodal:
+            emb_out = adapter.get_input_embeddings(
+                mx.array([prompt_ids], dtype=mx.int32), pixel_values=mx.zeros((1,))
+            )
+            adapter.set_pending_embeddings(emb_out.inputs_embeds)
+        gen = BatchGenerator(
+            adapter,
+            sampler=lambda lp: mx.argmax(lp, axis=-1),
+            stop_tokens={2},
+            completion_batch_size=4,
+            max_tokens=max_tokens,
+        )
+        uids = gen.insert([prompt_ids], max_tokens=[max_tokens])
+        uid = uids[0]
+        tokens: List[int] = []
+        mtp_state = None
+        try:
+            for _ in range(max_tokens + 32):
+                prompt_resps, gen_resps = gen.next()
+                gb = getattr(gen, "_generation_batch", None)
+                if gb is not None and getattr(gb, "_omlx_mtp_state", None) is not None:
+                    mtp_state = gb._omlx_mtp_state
+                if not prompt_resps and not gen_resps:
+                    break
+                for r in gen_resps:
+                    if r.uid == uid:
+                        tokens.append(int(r.token))
+        finally:
+            gen.close()
+            adapter.clear_pending_embeddings()
+        return tokens, mtp_state
+
+    # Build MTP-OFF and MTP-ON (depth=3, fixed=True, fast-draft Q4 lm_head + Q8 MTP) VLM adapters
+    lang_off, _ = _build_patched_model(
+        params, mtp_enabled=False, dtype=mx.bfloat16, seed=9090
+    )
+    adapter_off = VLMModelAdapter(_MiniVLMWrapper(lang_off, synth_img_feats))
+
+    lang_on, _ = _build_patched_model(
+        params, mtp_enabled=True, depth=3, fixed=True, dtype=mx.bfloat16, seed=9090
+    )
+    lang_on._omlx_mtp_fast_draft = True
+    adapter_on = VLMModelAdapter(_MiniVLMWrapper(lang_on, synth_img_feats))
+
+    assert adapter_on.mtp is lang_on.mtp
+    assert len(adapter_on.make_mtp_cache()) == 1
+    assert isinstance(adapter_on.make_mtp_cache()[0], DSAKVCache)
+
+    # 1. Multimodal prompt ([IMG] merged via inputs_embeds) -> 100% lossless greedy MTP
+    base_mm, off_mm_state = run_vlm_gen(adapter_off, mm_prompt, multimodal=True)
+    mtp_mm, on_mm_state = run_vlm_gen(adapter_on, mm_prompt, multimodal=True)
+    assert off_mm_state is None
+    assert on_mm_state is not None, "VLMModelAdapter did not activate MTP on multimodal prompt!"
+    assert on_mm_state.stats.cycles > 0
+    assert mtp_mm == base_mm, f"VLM multimodal MTP diverged!\nMTP:  {mtp_mm}\nBase: {base_mm}"
+
+    # 2. Text-only prompt through VLMModelAdapter -> 100% lossless greedy MTP + prompt priming
+    base_txt, off_txt_state = run_vlm_gen(adapter_off, text_prompt, multimodal=False)
+    mtp_txt, on_txt_state = run_vlm_gen(adapter_on, text_prompt, multimodal=False)
+    assert off_txt_state is None
+    assert on_txt_state is not None, "VLMModelAdapter did not activate MTP on text prompt!"
+    assert on_txt_state.stats.cycles > 0
+    assert on_txt_state.head_history_primed is True
+    assert mtp_txt == base_txt, f"VLM text MTP diverged!\nMTP:  {mtp_txt}\nBase: {base_txt}"
+
+
+def test_real_mistral_large5_vlm_model_with_mtp_sanitize_and_decode() -> None:
+    """Verify real MistralLarge5VLMModel (Pixtral vision + text + MTP) in VLMModelAdapter."""
+    from mlx_lm.generate import BatchGenerator
+
+    from omlx.models.vlm import VLMModelAdapter
+    from omlx.patches.mistral_large5.vision import MistralLarge5VLMModel
+
+    apply_mistral_large5_patch()
+    assert apply_mlx_lm_mtp_patch()
+
+    params = _make_mini_params(pattern="M-M*EMEM-", topk=12, mtp_topk=12, mxfp4=True)
+    params["vision_encoder"] = {
+        "image_token_id": 10,
+        "image_break_token_id": 12,
+        "image_end_token_id": 13,
+        "intermediate_size": 128,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "mm_projector_id": "patch_merge",
+        "spatial_merge_size": 2,
+        "hidden_size": 64,
+        "num_channels": 3,
+        "image_size": 28,
+        "max_image_size": 28,
+        "patch_size": 14,
+        "rope_theta": 10000.0,
+        "add_pre_mm_projector_layer_norm": True,
+        "adapter_bias": False,
+        "projector_gelu_tanh_approximate": True,
+    }
+
+    # Build a 28x28 image -> 2x2 patches -> 1x1 merged patch (1 [IMG] token!)
+    pixel_values = mx.zeros((1, 3, 28, 28), dtype=mx.bfloat16)
+    image_sizes = mx.array([[28, 28]], dtype=mx.int32)
+    mm_prompt = [1, 3, 10, 13, 42, 55, 67, 4]
+    max_tokens = 12
+
+    def build_vlm(mtp_enabled: bool) -> MistralLarge5VLMModel:
+        prev = is_mtp_active()
+        try:
+            set_mtp_active(mtp_enabled)
+            set_mtp_depth(3, fixed=True)
+            vlm = MistralLarge5VLMModel(params)
+            vlm.set_dtype(mx.bfloat16)
+            mx_w, _ = _build_native_weights(params, seed=6060, dtype=mx.bfloat16, include_mtp=True)
+            # Keep random vision weights already initialized on vlm; sanitize text + MTP weights
+            sanitized_text = vlm.sanitize(mx_w)
+            assert all(k.startswith("language_model.") for k in sanitized_text)
+            if mtp_enabled:
+                assert any(k.startswith("language_model.mtp.") for k in sanitized_text)
+            else:
+                assert not any(".mtp." in k for k in sanitized_text)
+            vlm.load_weights(list(sanitized_text.items()), strict=False)
+            # Re-seed vision weights identically across mtp_enabled=False/True
+            mx.random.seed(6061)
+            vis_params = {
+                f"vision_tower.{k}": (mx.random.normal(v.shape) * 0.05).astype(v.dtype)
+                for k, v in tree_flatten(vlm.vision_tower.parameters())
+            }
+            vlm.load_weights(list(vis_params.items()), strict=False)
+            vlm.eval()
+            mx.eval(vlm.parameters())
+            return vlm
+        finally:
+            set_mtp_active(prev)
+
+    def run_adapter(vlm: MistralLarge5VLMModel) -> Tuple[List[int], Any]:
+        adapter = VLMModelAdapter(vlm)
+        emb = adapter.get_input_embeddings(
+            mx.array([mm_prompt], dtype=mx.int32),
+            pixel_values=pixel_values,
+            image_sizes=image_sizes,
+        )
+        adapter.set_pending_embeddings(emb.inputs_embeds)
+        gen = BatchGenerator(
+            adapter,
+            sampler=lambda lp: mx.argmax(lp, axis=-1),
+            stop_tokens={2},
+            completion_batch_size=4,
+            max_tokens=max_tokens,
+        )
+        uids = gen.insert([mm_prompt], max_tokens=[max_tokens])
+        uid = uids[0]
+        tokens: List[int] = []
+        mtp_state = None
+        try:
+            for _ in range(max_tokens + 32):
+                pr, gr = gen.next()
+                gb = getattr(gen, "_generation_batch", None)
+                if gb is not None and getattr(gb, "_omlx_mtp_state", None) is not None:
+                    mtp_state = gb._omlx_mtp_state
+                if not pr and not gr:
+                    break
+                for r in gr:
+                    if r.uid == uid:
+                        tokens.append(int(r.token))
+        finally:
+            gen.close()
+            adapter.clear_pending_embeddings()
+        return tokens, mtp_state
+
+    vlm_off = build_vlm(False)
+    vlm_on = build_vlm(True)
+    vlm_on.language_model._omlx_mtp_fast_draft = True
+
+    base_toks, off_st = run_adapter(vlm_off)
+    mtp_toks, on_st = run_adapter(vlm_on)
+    assert off_st is None
+    assert on_st is not None and on_st.stats.cycles > 0
+    assert mtp_toks == base_toks
+
+
+
+
 
 

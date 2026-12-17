@@ -494,6 +494,39 @@ def normalize_params_dict(raw: dict[str, Any]) -> dict[str, Any]:
         "mtp_indexer_norm_eps": mtp_indexer_norm_eps,
     }
 
+    # Preserve normalized vision_config when present (raw params.json["vision_encoder"]
+    # or HF config.json["vision_config"]).
+    vis_raw = None
+    if isinstance(raw.get("vision_encoder"), dict):
+        vis_raw = dict(raw["vision_encoder"])
+    elif isinstance(raw.get("vision_config"), dict):
+        vis_raw = dict(raw["vision_config"])
+    elif isinstance(src.get("vision_encoder"), dict):
+        vis_raw = dict(src["vision_encoder"])
+    elif isinstance(src.get("vision_config"), dict):
+        vis_raw = dict(src["vision_config"])
+
+    if vis_raw is not None:
+        vis_norm = dict(vis_raw)
+        vis_norm.setdefault("text_hidden_size", hidden_size)
+        vis_norm.setdefault("rms_norm_eps", rms_norm_eps)
+        for k in (
+            "spatial_merge_size",
+            "add_pre_mm_projector_layer_norm",
+            "adapter_bias",
+            "projector_gelu_tanh_approximate",
+            "image_token_id",
+            "image_break_token_id",
+            "image_end_token_id",
+            "mm_projector_id",
+        ):
+            if k not in vis_norm and k in raw and raw[k] is not None:
+                vis_norm[k] = raw[k]
+        if "image_token_id" not in vis_norm and "image_token_index" in raw:
+            vis_norm["image_token_id"] = int(raw["image_token_index"])
+        result["vision_config"] = vis_norm
+        result["image_token_index"] = int(vis_norm.get("image_token_id", 10))
+
     # Preserve genuine MLX quantization config if an MLX-requantized checkpoint provides one
     # (never Mistral's FP8 qformat_weight block!).
     qcfg = src.get("quantization") or src.get("quantization_config")
@@ -501,6 +534,78 @@ def normalize_params_dict(raw: dict[str, Any]) -> dict[str, Any]:
         result["quantization"] = qcfg
 
     return result
+
+
+def _read_checkpoint_tensor_names(path: Path) -> set[str]:
+    """Return tensor key names from index JSON or safetensors headers without loading weights."""
+    for idx_name in ("consolidated.safetensors.index.json", "model.safetensors.index.json"):
+        idx_file = path / idx_name
+        if idx_file.is_file():
+            try:
+                with open(idx_file, encoding="utf-8") as f:
+                    data = json.load(f)
+                wm = data.get("weight_map")
+                if isinstance(wm, dict) and wm:
+                    return set(wm.keys())
+            except Exception:  # noqa: BLE001
+                pass
+
+    names: set[str] = set()
+    for sf in sorted(path.glob("*.safetensors")):
+        try:
+            with open(sf, "rb") as f:
+                header_len = int.from_bytes(f.read(8), "little")
+                header = json.loads(f.read(header_len).decode("utf-8"))
+            if isinstance(header, dict):
+                names.update(k for k in header.keys() if k != "__metadata__")
+        except Exception:  # noqa: BLE001
+            continue
+    return names
+
+
+def has_mistral_large5_vision(model_path: Path | str) -> bool:
+    """Return True iff `model_path` is a Mistral 5 checkpoint with BOTH vision config
+    AND complete vision encoder weights (patch_conv + transformer layer 0).
+
+    Routes raw multimodal checkpoints (e.g. `NemoChonk-Nano-95B-A7B-Preview`) to VLM,
+    while keeping text-only checkpoints (e.g. `-Q8` conversions or partial stubs) on LLM.
+    """
+    path = Path(model_path)
+    if not is_mistral_large5_dir(path):
+        return False
+
+    try:
+        cfg = load_mistral_large5_config(path)
+    except Exception:  # noqa: BLE001
+        return False
+
+    if not isinstance(cfg.get("vision_config"), dict) or not cfg["vision_config"]:
+        return False
+
+    keys = _read_checkpoint_tensor_names(path)
+    if not keys:
+        return False
+
+    has_patch_conv = any(
+        k in keys
+        for k in (
+            "vision_encoder.patch_conv.weight",
+            "mm_embeddings.vision_encoder.patch_conv.weight",
+            "vision_tower.patch_conv.weight",
+            "vision_tower.vision_encoder.patch_conv.weight",
+        )
+    )
+    has_layer0 = any(
+        k in keys
+        for k in (
+            "vision_encoder.transformer.layers.0.attention.wq.weight",
+            "mm_embeddings.vision_encoder.transformer.layers.0.attention.wq.weight",
+            "vision_tower.transformer.layers.0.attention.wq.weight",
+            "vision_tower.transformer.layers.0.attention.q_proj.weight",
+            "vision_tower.vision_encoder.transformer.layers.0.attention.wq.weight",
+        )
+    )
+    return has_patch_conv and has_layer0
 
 
 def load_mistral_large5_config(model_path: Path | str) -> dict[str, Any]:
@@ -596,6 +701,10 @@ class ModelArgs(BaseModelArgs):
     mtp_index_n_heads: int = 4
     mtp_index_head_dim: int = 128
     mtp_indexer_norm_eps: float = 1e-6
+
+    # Optional multimodal vision config (Pixtral ViT + PatchMerger + Adapter)
+    vision_config: Optional[dict[str, Any]] = field(default=None)
+    image_token_index: int = 10
 
     # Optional MLX quantization dict (only when MLX-quantized, never Mistral FP8)
     quantization: Optional[dict[str, Any]] = field(default=None)

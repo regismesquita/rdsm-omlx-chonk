@@ -776,28 +776,32 @@ def _patch_model(ml5: Any) -> None:
         Model.__init__ = __init__
         Model._omlx_ml5_mtp_init = True
 
-    # 2. __call__ with return_hidden, n_confirmed, and prompt priming capture
+    # 2. __call__ with return_hidden, n_confirmed, inputs_embeds, skip_logits, and prompt priming capture
     if not _is_ours(Model, "__call__"):
         orig_call = Model.__call__
 
         def __call__(
             self,
-            inputs: mx.array,
+            inputs: Optional[mx.array] = None,
             cache: Optional[List[Any]] = None,
             input_embeddings: Optional[mx.array] = None,
+            inputs_embeds: Optional[mx.array] = None,
             return_hidden: bool = False,
             n_confirmed: int = 0,
+            skip_logits: bool = False,
         ):
+            embeds = inputs_embeds if inputs_embeds is not None else input_embeddings
             if (
                 not return_hidden
                 and not n_confirmed
+                and not skip_logits
                 and not getattr(self, "_omlx_mtp_decode_enabled", False)
             ):
                 return orig_call(
                     self,
                     inputs,
                     cache=cache,
-                    input_embeddings=input_embeddings,
+                    input_embeddings=embeds,
                 )
 
             prev_tl = getattr(_MTP_N_CONFIRMED, "value", 0)
@@ -807,13 +811,19 @@ def _patch_model(ml5: Any) -> None:
                 out = self.model(
                     inputs,
                     cache=cache,
-                    input_embeddings=input_embeddings,
+                    input_embeddings=embeds,
                 )
             finally:
                 if n_confirmed:
                     _MTP_N_CONFIRMED.value = prev_tl
 
-            if not return_hidden and not n_confirmed and input_embeddings is None:
+            if (
+                not return_hidden
+                and not n_confirmed
+                and embeds is None
+                and inputs is not None
+                and getattr(self, "_omlx_mtp_decode_enabled", False)
+            ):
                 try:
                     from ..mlx_lm_mtp import prompt_priming
 
@@ -823,6 +833,11 @@ def _patch_model(ml5: Any) -> None:
                         "MistralLarge5 MTP prompt-priming capture failed",
                         exc_info=True,
                     )
+
+            if skip_logits:
+                if return_hidden:
+                    return out, out
+                return out
 
             logits = _project_logits(self, out)
             if return_hidden:

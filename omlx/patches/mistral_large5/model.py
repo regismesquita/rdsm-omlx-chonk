@@ -3347,11 +3347,16 @@ class Model(nn.Module):
 
     def __call__(
         self,
-        inputs: mx.array,
+        inputs: Optional[mx.array] = None,
         cache: Optional[List[Any]] = None,
         input_embeddings: Optional[mx.array] = None,
+        inputs_embeds: Optional[mx.array] = None,
+        skip_logits: bool = False,
     ) -> mx.array:
-        out = self.model(inputs, cache=cache, input_embeddings=input_embeddings)
+        embeds = input_embeddings if input_embeddings is not None else inputs_embeds
+        out = self.model(inputs, cache=cache, input_embeddings=embeds)
+        if skip_logits:
+            return out
         return self.project_logits(out)
 
     def make_cache(self) -> List[Any]:

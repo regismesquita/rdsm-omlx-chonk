@@ -495,6 +495,14 @@ def test_convert_full_mtp_checkpoint_bits8_bits16_and_no_mtp(tmp_path: Path) -> 
     # Load native, converted-16, and converted-8 with MTP enabled and compare forward + MTP logits
     import mlx_lm.utils as mlx_utils
 
+    from omlx.utils.model_loading import (
+        _patch_mlx_lm_load_config,
+        _patch_mlx_lm_load_model,
+    )
+
+    _patch_mlx_lm_load_config()
+    _patch_mlx_lm_load_model()
+
     set_mtp_active_standalone(True)
     try:
         raw_model, _ = mlx_utils.load_model(src_dir, strict=True)

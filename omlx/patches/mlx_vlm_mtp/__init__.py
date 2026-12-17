@@ -116,6 +116,10 @@ _RUNTIME_PATCHES_BY_TYPE: dict[str, tuple[str, ...]] = {
     "hy_v4_vl": (),
     "hy_v4_flash": (),
     "bailing_moe_v3_vl": (),
+    # Mistral 5 / NemoChonk manages its own MTP head inside mistral_large5.mtp.
+    "mistral_large5": (),
+    "nemochonk": (),
+    "nemochonk_text": (),
 }
 
 
