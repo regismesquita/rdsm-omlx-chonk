@@ -1128,3 +1128,193 @@ def test_mtp_bf16_mxfp4_parity() -> None:
         np.array(mlx_logits), ref_logits, atol=5e-2, rtol=5e-2
     )
 
+
+# ---------------------------------------------------------------------------
+# 6. Converted --trunk-bits 8 (QuantizedLinear/QuantizedEmbedding) + MXFP4 MTP
+# ---------------------------------------------------------------------------
+
+
+def _export_converted_8bit_checkpoint(
+    dst_dir: Path,
+    params: Dict[str, Any],
+    *,
+    seed: int = 808,
+    group_size: int = 64,
+    bits: int = 8,
+) -> Dict[str, Any]:
+    """Export a pre-mapped MLX checkpoint with 8-bit affine trunk + lossless MXFP4 experts."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    cfg = normalize_params_dict(params)
+    cfg["quantization"] = {"group_size": group_size, "bits": bits, "mode": "affine"}
+    cfg["quantization_config"] = dict(cfg["quantization"])
+
+    # Sanitize raw synthetic weights (trunk + MTP) using the patched model to get exact MLX keys
+    model_tmp, _ = _build_patched_model(
+        params, mtp_enabled=True, depth=3, dtype=mx.bfloat16, seed=seed
+    )
+    mx_weights, _ = _build_native_weights(
+        params, seed=seed, dtype=mx.bfloat16, include_mtp=True
+    )
+    sanitized = model_tmp.sanitize(mx_weights)
+
+    # Sensitive projections kept in BF16/FP32 (matching convert.py contract #62/#65)
+    unquant_suffixes = (
+        ".gate.weight",
+        ".w_decay.weight",
+        ".w_beta.weight",
+        ".conv1d.weight",
+        ".indexer.weights_proj.weight",
+    )
+
+    exported: Dict[str, mx.array] = {}
+    for k, v in sanitized.items():
+        if (
+            k.endswith(".weight")
+            and ".mlp.experts." not in k
+            and v.ndim == 2
+            and v.shape[-1] % group_size == 0
+            and not k.endswith(unquant_suffixes)
+        ):
+            stem = k[: -len(".weight")]
+            wq, sc, bi = mx.quantize(v, group_size=group_size, bits=bits, mode="affine")
+            exported[f"{stem}.weight"] = wq
+            exported[f"{stem}.scales"] = sc
+            exported[f"{stem}.biases"] = bi
+        else:
+            exported[k] = v
+
+    shard_name = "model-00001-of-00001.safetensors"
+    mx.save_safetensors(str(dst_dir / shard_name), exported)
+    index = {
+        "metadata": {},
+        "weight_map": {k: shard_name for k in sorted(exported)},
+    }
+    (dst_dir / "model.safetensors.index.json").write_text(
+        json.dumps(index), encoding="utf-8"
+    )
+    (dst_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    return cfg
+
+
+def test_converted_8bit_trunk_mxfp4_experts_load_model_and_mtp_lossless(
+    tmp_path: Path,
+) -> None:
+    """Verify --trunk-bits 8 + MXFP4 checkpoint loads via mlx_lm.utils.load_model and runs lossless MTP."""
+    import mlx.nn as nn
+    import mlx_lm.utils as lu
+    from mlx_lm.generate import BatchGenerator
+
+    from omlx.patches.mistral_large5.model import MXFP4SwitchLinear
+
+    params = _make_mini_params(pattern="M-M*EMEM-", topk=12, mtp_topk=12, mxfp4=True)
+    ckpt_dir = tmp_path / "NemoChonk-8bit-Trunk"
+    cfg = _export_converted_8bit_checkpoint(ckpt_dir, params, seed=808)
+
+    # 1. Discovery / admin / model_loading MTP compatibility gates
+    assert _has_mtp_heads(cfg) is True
+    assert _is_mtp_compatible(cfg, "mistral_large5") is True
+    assert _checkpoint_has_mtp_weights(ckpt_dir) is True
+    assert lightning_mtp_supported(ckpt_dir) is True
+    ok, reason = _mtp_compat_for_model({"model_path": str(ckpt_dir)})
+    assert ok is True, reason
+
+    apply_mistral_large5_patch()
+    assert apply_mlx_lm_mtp_patch()
+
+    prompt = [1, 10, 22, 35, 48, 59, 71, 83]
+    max_tokens = 16
+
+    def run_gen(model: Model) -> Tuple[List[int], Any]:
+        gen = BatchGenerator(
+            model,
+            sampler=lambda lp: mx.argmax(lp, axis=-1),
+            stop_tokens={2},
+            completion_batch_size=4,
+            max_tokens=max_tokens,
+        )
+        uids = gen.insert([prompt], max_tokens=[max_tokens])
+        uid = uids[0]
+        tokens: List[int] = []
+        mtp_state = None
+        try:
+            for _ in range(max_tokens + 32):
+                prompt_resps, gen_resps = gen.next()
+                gb = getattr(gen, "_generation_batch", None)
+                if gb is not None and getattr(gb, "_omlx_mtp_state", None) is not None:
+                    mtp_state = gb._omlx_mtp_state
+                if not prompt_resps and not gen_resps:
+                    break
+                for r in gen_resps:
+                    if r.uid == uid:
+                        tokens.append(int(r.token))
+        finally:
+            gen.close()
+        return tokens, mtp_state
+
+    prev_active = is_mtp_active()
+    try:
+        # 2. Load with MTP OFF via mlx_lm.utils.load_model (strict=True)
+        set_mtp_active(False)
+        model_off, _ = lu.load_model(ckpt_dir, strict=True)
+        assert not hasattr(model_off, "mtp")
+        assert isinstance(model_off.lm_head, nn.QuantizedLinear)
+        assert isinstance(model_off.model.embed_tokens, nn.QuantizedEmbedding)
+        # Verify MXFP4 routed experts stayed MXFP4SwitchLinear (never double-quantized)
+        moe_layer = next(l for l in model_off.layers if l.is_moe)
+        assert isinstance(moe_layer.mlp.experts.w1, MXFP4SwitchLinear)
+        assert moe_layer.mlp.experts.w1.mode == "mxfp4"
+        assert isinstance(moe_layer.mlp.gate, nn.Linear)
+        assert not isinstance(moe_layer.mlp.gate, nn.QuantizedLinear)
+        baseline_tokens, off_state = run_gen(model_off)
+        assert off_state is None
+        assert len(baseline_tokens) > 0
+
+        # 3. Load with MTP ON via mlx_lm.utils.load_model (strict=True)
+        set_mtp_active(True)
+        set_mtp_depth(3, fixed=True)
+        model_on, _ = lu.load_model(ckpt_dir, strict=True)
+        assert hasattr(model_on, "mtp")
+        assert model_on._omlx_mtp_decode_enabled is True
+        assert model_on._omlx_mtp_chain is True
+        assert isinstance(model_on.lm_head, nn.QuantizedLinear)
+        assert isinstance(model_on.model.embed_tokens, nn.QuantizedEmbedding)
+        assert isinstance(model_on.mtp.eagle_linear, nn.QuantizedLinear)
+        assert model_on.mtp.eagle_linear.bits == 8
+        assert model_on.mtp.eagle_linear.group_size == 64
+
+        mtp_layer0 = model_on.mtp.layers[0]
+        assert isinstance(mtp_layer0.self_attn.wq, nn.QuantizedLinear)
+        assert isinstance(mtp_layer0.self_attn.indexer.wq_b, nn.QuantizedLinear)
+        assert not isinstance(mtp_layer0.self_attn.indexer.weights_proj, nn.QuantizedLinear)
+        assert isinstance(mtp_layer0.mlp.routed_expert_down_proj, nn.QuantizedLinear)
+        assert isinstance(mtp_layer0.mlp.shared_experts.w1, nn.QuantizedLinear)
+        assert not isinstance(mtp_layer0.mlp.gate, nn.QuantizedLinear)
+        assert isinstance(mtp_layer0.mlp.experts.w1, MXFP4SwitchLinear)
+        assert isinstance(mtp_layer0.mlp.experts.w2, MXFP4SwitchLinear)
+        assert mtp_layer0.mlp.experts.w1.mode == "mxfp4"
+        assert mtp_layer0.mlp.experts.w1.bits == 4
+
+        # Verify mtp_forward returns FP32 logits (unemb_logits_in_fp32=True)
+        mtp_cache = model_on.make_mtp_cache()
+        h_test = mx.zeros((1, 2, params["dim"]), dtype=mx.bfloat16)
+        t_test = mx.array([[10, 22]], dtype=mx.int32)
+        mtp_logits, mtp_h = model_on.mtp_forward(
+            h_test, t_test, mtp_cache, return_hidden=True, logits_keep=1
+        )
+        mx.eval(mtp_logits, mtp_h)
+        assert mtp_logits.shape == (1, 1, params["vocab_size"])
+        assert mtp_logits.dtype == mx.float32
+        assert mtp_cache[0].offset == 2
+
+        # 4. End-to-end BatchGenerator lossless greedy decoding on 8-bit trunk + MXFP4
+        mtp_tokens, on_state = run_gen(model_on)
+        assert on_state is not None, "BatchGenerator did not activate MTP on 8-bit trunk!"
+        assert on_state.stats.cycles > 0
+        assert on_state.head_history_primed is True
+        assert mtp_tokens == baseline_tokens, (
+            f"8-bit trunk greedy MTP diverged!\nMTP:  {mtp_tokens}\nBase: {baseline_tokens}"
+        )
+    finally:
+        set_mtp_active(prev_active)
+
+

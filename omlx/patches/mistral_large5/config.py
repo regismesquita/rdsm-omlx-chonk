@@ -496,7 +496,7 @@ def normalize_params_dict(raw: dict[str, Any]) -> dict[str, Any]:
 
     # Preserve genuine MLX quantization config if an MLX-requantized checkpoint provides one
     # (never Mistral's FP8 qformat_weight block!).
-    qcfg = src.get("quantization")
+    qcfg = src.get("quantization") or src.get("quantization_config")
     if isinstance(qcfg, dict) and "bits" in qcfg and "qformat_weight" not in qcfg:
         result["quantization"] = qcfg
 

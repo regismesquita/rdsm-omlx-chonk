@@ -1292,7 +1292,7 @@ def test_decode_metal_kernels_and_zero_copy_fusion_parity():
         class_predicate=lambda path, mod: (
             isinstance(mod, nn.Linear)
             and not isinstance(mod, nn.QuantizedLinear)
-            and not path.endswith(("w_decay", "w_beta", "gate", "weights_proj"))
+            and not path.endswith((".w_decay", ".w_beta", ".gate", ".weights_proj"))
         ),
     )
     mx.eval(model.parameters())
@@ -1311,3 +1311,167 @@ def test_decode_metal_kernels_and_zero_copy_fusion_parity():
     _ = model_bf16(mx.array([[5]], dtype=mx.int32), cache=model_bf16.make_cache())
     keys_after = {k for k, _ in tree_flatten(model_bf16.parameters())}
     assert keys_before == keys_after
+
+
+def test_phase2_nax_sparse_prefill_gdp16_shared_indexer_and_8bit_trunk(tmp_path: Path):
+    """Verify Phase 2: NAX gather sparse prefill, T>1 GDP16 kernel, sharing='shared', and 8-bit trunk."""
+    from mlx_lm.models.cache import ArraysCache
+    from mlx_lm.utils import load_model as mlx_load_model
+    from omlx.patches.mistral_large5 import model as ml5_mod
+
+    mx.random.seed(2027)
+
+    # 1. NAX indexer + O(L*topk) gather-based sparse DSA prefill (head_dim=128, topk=512, S=640, L=64)
+    params_dsa = _make_mini_params(pattern="M*", topk=512, mxfp4=False)
+    params_dsa["dsa"]["head_dim"] = 128
+    params_dsa["dsa"]["n_heads"] = 4
+    args_dsa = ModelArgs.from_dict(params_dsa)
+    dsa = MistralSparseMQAAttention(args_dsa, use_sparse=True, has_indexer=True)
+    dsa.apply(lambda p: p.astype(mx.bfloat16) if p.dtype == mx.float32 else p)
+    mx.eval(dsa.parameters())
+
+    c_gpu = DSAKVCache()
+    c_cpu = DSAKVCache()
+    x_ctx = (mx.random.normal((1, 576, args_dsa.hidden_size)) * 0.15).astype(mx.bfloat16)
+    _ = dsa(x_ctx, mask="causal", cache=c_gpu)
+    mx.eval(c_gpu.keys, c_gpu.values, c_gpu.indexer_keys)
+    c_cpu.state = (mx.array(c_gpu.state[0]), mx.array(c_gpu.state[1]), mx.array(c_gpu.state[2]))
+
+    x_q = (mx.random.normal((1, 64, args_dsa.hidden_size)) * 0.15).astype(mx.bfloat16)
+    out_gpu, topk_gpu = dsa(x_q, mask="causal", cache=c_gpu, return_topk=True)
+    with mx.stream(mx.cpu):
+        out_cpu, topk_cpu = dsa(x_q, mask="causal", cache=c_cpu, return_topk=True)
+    mx.eval(out_gpu, topk_gpu, out_cpu, topk_cpu)
+    assert out_gpu.shape == (1, 64, args_dsa.hidden_size)
+    assert topk_gpu is not None and topk_gpu.shape == (1, 1, 64, 512)
+    assert not mx.any(mx.isnan(out_gpu)).item()
+    # Both GPU (NAX + gather) and CPU (exact FP32 + gather) should agree within BF16 tolerance
+    err_sparse = float(mx.max(mx.abs(out_gpu.astype(mx.float32) - out_cpu.astype(mx.float32))).item())
+    assert err_sparse < 5e-2, f"NAX gather sparse prefill err={err_sparse}"
+
+    # Verify gather-based O(L*topk) sparse prefill matches Flash SDPA masked path exactly!
+    q_chk, k_chk, v_chk, _ = dsa._project_qkv_ik(x_q)
+    k_all, v_all, _ = c_gpu.fetch()
+    g_out = dsa._sparse_mqa_prefill(
+        q_chk, k_all, v_all, topk_gpu, offset=576, bool_mask=None, force_gather=True
+    )
+    s_out = dsa._sparse_mqa_prefill(
+        q_chk, k_all, v_all, topk_gpu, offset=576, bool_mask=None, force_gather=False
+    )
+    mx.eval(g_out, s_out)
+    assert float(mx.max(mx.abs(g_out.astype(mx.float32) - s_out.astype(mx.float32))).item()) < 2e-2
+
+    # Left-padded B=2 batched sparse prefill (all-masked leading rows must never produce NaN!)
+    params_lp = _make_mini_params(pattern="M*", topk=4, mxfp4=False)
+    dsa_lp = MistralSparseMQAAttention(ModelArgs.from_dict(params_lp), use_sparse=True, has_indexer=True)
+    dsa_lp.apply(lambda p: p.astype(mx.bfloat16) if p.dtype == mx.float32 else p)
+    mx.eval(dsa_lp.parameters())
+    bc = BatchDSAKVCache([4, 0])
+    x_lp = (mx.random.normal((2, 72, params_lp["dim"])) * 0.2).astype(mx.bfloat16)
+    mask_lp = bc.make_mask(72)
+    out_lp = dsa_lp(x_lp, mask=mask_lp, cache=bc)
+    mx.eval(out_lp)
+    assert out_lp.shape == (2, 72, params_lp["dim"])
+    assert not mx.any(mx.isnan(out_lp)).item()
+
+    # 2. T > 1 16-row smem-staged 8-lane GDP prefill kernel (T=4 MTP verify, T=64 short prefill, B=2 masked)
+    params_gdp = _make_mini_params(pattern="M-", decay_lower_bound=-0.5, mxfp4=False)
+    gdp = MistralGDPAttention(ModelArgs.from_dict(params_gdp))
+    gdp.apply(lambda p: p.astype(mx.bfloat16) if p.dtype == mx.float32 else p)
+    mx.eval(gdp.parameters())
+
+    for B_g, T_g, use_mask in [(1, 4, False), (1, 64, False), (2, 12, True)]:
+        xg = (mx.random.normal((B_g, T_g, params_gdp["dim"])) * 0.2).astype(mx.bfloat16)
+        mg = mx.array([[False, False, False, False] + [True] * (T_g - 4), [True] * T_g]) if use_mask else None
+        cg = ArraysCache(size=2)
+        cc = ArraysCache(size=2)
+        yg = gdp(xg, mask=mg, cache=cg)
+        with mx.stream(mx.cpu):
+            yc = gdp(xg, mask=mg, cache=cc)
+        mx.eval(yg, cg[0], cg[1], yc, cc[0], cc[1])
+        assert float(mx.max(mx.abs(yg.astype(mx.float32) - yc.astype(mx.float32))).item()) < 2e-2
+        assert float(mx.max(mx.abs(cg[1] - cc[1])).item()) < 3e-2
+
+    # 3. sharing="shared" DSA indexer propagation ("F" -> "S") across prefill and decode
+    params_sh = _make_mini_params(pattern="M*M*E", topk=8, mxfp4=False)
+    params_sh["dsa"]["sharing"] = "off,full,off,shared,off"
+    args_sh = ModelArgs.from_dict(params_sh)
+    assert args_sh.index_topk_pattern == ["D", "F", "D", "S"]
+    model_sh = Model(args_sh)
+    assert model_sh.layers[1].self_attn.indexer is not None
+    assert model_sh.layers[3].self_attn.indexer is None
+    assert model_sh.layers[3].self_attn.use_sparse is True
+    mx.eval(model_sh.parameters())
+
+    toks_sh = mx.random.randint(0, params_sh["vocab_size"], (1, 14), dtype=mx.int32)
+    c_sh_gpu = model_sh.make_cache()
+    c_sh_cpu = model_sh.make_cache()
+    o_sh_pre_g = model_sh(toks_sh[:, :12], cache=c_sh_gpu)
+    o_sh_dec_g = model_sh(toks_sh[:, 12:13], cache=c_sh_gpu)
+    with mx.stream(mx.cpu):
+        o_sh_pre_c = model_sh(toks_sh[:, :12], cache=c_sh_cpu)
+        o_sh_dec_c = model_sh(toks_sh[:, 12:13], cache=c_sh_cpu)
+    mx.eval(o_sh_pre_g, o_sh_dec_g, o_sh_pre_c, o_sh_dec_c)
+    assert float(mx.max(mx.abs(o_sh_pre_g - o_sh_pre_c)).item()) < 5e-2
+    assert float(mx.max(mx.abs(o_sh_dec_g - o_sh_dec_c)).item()) < 5e-2
+
+    # 4. Full affine 8-bit trunk (bits=8, group_size=64) + lossless MXFP4 experts round-trip via mlx_lm.load_model
+    apply_mistral_large5_patch()
+    params_q8 = _make_mini_params(pattern="M-M*EMEM-", topk=10, mxfp4=True)
+    mx_w, _ = _make_native_weights(params_q8, seed=808, dtype=mx.bfloat16)
+    norm_cfg = normalize_params_dict(params_q8)
+    ref_model = Model(ModelArgs.from_dict(norm_cfg))
+    ref_model.load_weights(list(ref_model.sanitize(mx_w).items()), strict=True)
+    mx.eval(ref_model.parameters())
+
+    # Simulate --trunk-bits 8 conversion (group_size=64, bits=8, mode="affine") + untouched MXFP4 experts
+    q8_model = Model(ModelArgs.from_dict(norm_cfg))
+    q8_model.load_weights(list(q8_model.sanitize(mx_w).items()), strict=True)
+    nn.quantize(
+        q8_model,
+        group_size=64,
+        bits=8,
+        mode="affine",
+        class_predicate=lambda path, mod: (
+            hasattr(mod, "to_quantized")
+            and not path.endswith((".w_decay", ".w_beta", ".gate", ".weights_proj"))
+            and (mod.weight.shape[-1] % 64 == 0)
+        ),
+    )
+    mx.eval(q8_model.parameters())
+
+    from mlx.utils import tree_flatten as _tf
+    q8_dir = tmp_path / "ml5_q8_ckpt"
+    q8_dir.mkdir()
+    q8_cfg = dict(norm_cfg)
+    q8_cfg["quantization"] = {"group_size": 64, "bits": 8, "mode": "affine"}
+    (q8_dir / "config.json").write_text(json.dumps(q8_cfg), encoding="utf-8")
+    mx.save_safetensors(str(q8_dir / "model.safetensors"), dict(_tf(q8_model.parameters())))
+
+    loaded_q8, _ = mlx_load_model(q8_dir)
+    assert isinstance(loaded_q8.model.embed_tokens, nn.QuantizedEmbedding)
+    assert isinstance(loaded_q8.lm_head, nn.QuantizedLinear)
+    assert isinstance(loaded_q8.layers[0].self_attn.wq, nn.QuantizedLinear)
+    assert not isinstance(loaded_q8.layers[0].self_attn.w_decay, nn.QuantizedLinear)
+    assert isinstance(loaded_q8.layers[2].self_attn.wq, nn.QuantizedLinear)
+    assert isinstance(loaded_q8.layers[2].self_attn.indexer.wk, nn.QuantizedLinear)
+    assert not isinstance(loaded_q8.layers[2].mlp.gate, nn.QuantizedLinear)
+    assert loaded_q8.layers[2].mlp.experts.w1.mode == "mxfp4"
+
+    toks_q8 = mx.array([[10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]], dtype=mx.int32)
+    c_ref = ref_model.make_cache()
+    c_q8 = loaded_q8.make_cache()
+    r_pre = ref_model(toks_q8[:, :10], cache=c_ref)
+    r_dec = ref_model(toks_q8[:, 10:11], cache=c_ref)
+    q_pre = loaded_q8(toks_q8[:, :10], cache=c_q8)
+    q_dec = loaded_q8(toks_q8[:, 10:11], cache=c_q8)
+    mx.eval(r_pre, r_dec, q_pre, q_dec)
+    assert q_pre.dtype == mx.float32 and q_dec.dtype == mx.float32
+    assert float(mx.mean(mx.abs(q_pre - r_pre)).item()) < 0.05
+    assert float(mx.max(mx.abs(q_pre - r_pre)).item()) < 0.35
+    assert float(mx.mean(mx.abs(q_dec - r_dec)).item()) < 0.05
+    assert float(mx.max(mx.abs(q_dec - r_dec)).item()) < 0.35
+    assert int(mx.argmax(q_dec[0, -1]).item()) == int(mx.argmax(r_dec[0, -1]).item())
+    # Verify 4-way quantized fusion triggered cleanly on both GDP and DSA!
+    assert getattr(loaded_q8.layers[0].self_attn, "_fused_in_proj_quant", None) is not None
+    assert getattr(loaded_q8.layers[2].self_attn, "_fused_qkv_ik_quant", None) is not None

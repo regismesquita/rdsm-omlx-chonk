@@ -36,6 +36,10 @@ _NATIVE_REASONING_MODEL_TYPES = {
     # Hy4 templates apply their own native markers and history-retention policy.
     "hy_v4_vl",
     "hy_v4_flash",
+    # Mistral Large 5 (NemoChonk) renders history reasoning_content into [THINK]...[/THINK].
+    "mistral_large5",
+    "nemochonk",
+    "nemochonk_text",
 }
 
 

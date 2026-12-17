@@ -669,3 +669,99 @@ def test_real_nemochonk_tekken_v15_and_params_readonly() -> None:
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     assert elapsed_ms < 200.0, f"TekkenStreamingDetokenizer too slow: {elapsed_ms:.2f}ms for 5000 tokens"
     assert detok_perf.text == tw.decode(long_ids, skip_special_tokens=False)
+
+
+def test_native_reasoning_continue_final_and_mid_system() -> None:
+    from jinja2 import Template
+
+    from omlx.api.utils import (
+        cache_reasoning_output,
+        chat_template_preserves_mid_system,
+        uses_native_reasoning_content,
+    )
+    from omlx.patches.mistral_large5.tokenizer import MISTRAL_V15_CHAT_TEMPLATE
+
+    for mt in ("mistral_large5", "nemochonk", "nemochonk_text"):
+        assert (
+            uses_native_reasoning_content(
+                "NemoChonk-Nano-95B-A7B-Preview",
+                config_model_type=mt,
+                engine_model_type=mt,
+            )
+            is True
+        )
+    assert (
+        cache_reasoning_output(None, native_reasoning=True, chat_template_kwargs=None)
+        is True
+    )
+
+    tpl = Template(MISTRAL_V15_CHAT_TEMPLATE)
+
+    class _TemplateTok:
+        chat_template = MISTRAL_V15_CHAT_TEMPLATE
+        bos_token = "<s>"
+        eos_token = "</s>"
+
+        def apply_chat_template(
+            self,
+            messages,
+            *,
+            tools=None,
+            tokenize=False,
+            add_generation_prompt=False,
+            continue_final_message=False,
+            **kwargs,
+        ):
+            del tokenize, add_generation_prompt
+            return tpl.render(
+                messages=messages,
+                tools=tools,
+                bos_token=self.bos_token,
+                eos_token=self.eos_token,
+                continue_final_message=continue_final_message,
+                **kwargs,
+            )
+
+    tok = _TemplateTok()
+    assert chat_template_preserves_mid_system(
+        tok, preceding_role="user", placement="tail"
+    )
+    assert chat_template_preserves_mid_system(
+        tok, preceding_role="tool", placement="tail"
+    )
+
+    # Multi-turn prefix stability with leading system + reasoning_content + tool + mid-system
+    t1 = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "hello"},
+    ]
+    t2 = t1 + [
+        {
+            "role": "assistant",
+            "reasoning_content": "plan",
+            "content": "",
+            "tool_calls": [
+                {"function": {"name": "Read", "arguments": {"path": "a.py"}}}
+            ],
+        },
+        {"role": "tool", "content": "ok"},
+        {"role": "system", "content": "reminder"},
+        {"role": "user", "content": "next"},
+    ]
+    p1 = tok.apply_chat_template(t1)
+    p2 = tok.apply_chat_template(t2)
+    assert p2.startswith(p1)
+    assert "[THINK]plan[/THINK]" in p2
+    assert p2.index("[SYSTEM_PROMPT]reminder[/SYSTEM_PROMPT]") > p2.index(
+        "[/TOOL_RESULTS]"
+    )
+
+    # continue_final_message=True omits trailing </s> on the final assistant turn
+    partial_msgs = t1 + [
+        {"role": "assistant", "reasoning_content": "step 1", "content": "partial"}
+    ]
+    normal = tok.apply_chat_template(partial_msgs, continue_final_message=False)
+    cont = tok.apply_chat_template(partial_msgs, continue_final_message=True)
+    assert normal.endswith("partial</s>")
+    assert cont.endswith("partial")
+    assert normal == cont + "</s>"

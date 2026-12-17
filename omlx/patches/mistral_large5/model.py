@@ -63,8 +63,26 @@ try:
 except Exception:  # noqa: BLE001
     _quant_matmul_fast = None
 
+try:
+    from omlx.patches.glm_moe_dsa.indexer_nax import (
+        indexer_scores_nax as _indexer_scores_nax,
+        max_rows_per_call as _nax_max_rows_per_call,
+        nax_indexer_available as _nax_indexer_available,
+    )
+except Exception:  # noqa: BLE001
+    _indexer_scores_nax = None
+    _nax_max_rows_per_call = None
+    _nax_indexer_available = None
+
 _DSA_NATIVE_TOPKS = (512, 2048)
+_NAX_INDEXER_MIN_ROWS = 8
+_DSA_SPARSE_MICRO_CHUNK = 16
+# Below S <= topk * 16 (~32k for topk=2048), Flash SDPA over a chunked bool mask
+# beats gathering [B, cL, topk, D] K/V copies by up to 2.5x on M5 Max; above that,
+# O(L * topk) gather wins in both speed and memory through 1M context.
+_DSA_GATHER_MIN_RATIO = 16
 _GDP_PIPELINED_MIN_STEPS = 12
+_GDP_SMEM16_MAX_STEPS = 128
 
 _SUBLAYER_RE = re.compile(r"^layers\.(\d+)\.(.+)$")
 _CONNECTION_LOGIT_RE = re.compile(
@@ -392,6 +410,137 @@ def _get_gdp_mega_kernel():
             "params",
         ],
         output_names=["out", "conv_st_out", "ssm_st_out"],
+        source=src,
+        header=_METAL_COMMON_HEADER,
+    )
+
+
+@lru_cache(maxsize=1)
+def _get_gdp_prefill16_kernel():
+    """16-row smem-staged 8-lane register-resident T>1 GDP prefill Metal kernel.
+
+    Stages L2-normalized [q, k0, k1, k2] once per 16 value rows in threadgroup memory
+    (4 simdgroups = 128 threads) and executes R=3 Householder updates + readout in
+    registers without 3x step expansion (`q_zeros`/`g_ones`/`swapaxes`).
+    """
+    src = """
+    // Grid: (128, DV/16, B*HV), threadgroup: (128, 1, 1)
+    const uint sg = simdgroup_index_in_threadgroup;   // 0..3
+    const uint lane = thread_index_in_simdgroup;      // 0..31
+    const uint row_in_sg = lane >> 3;                 // 0..3
+    const uint rlane = lane & 7;                      // 0..7
+    const uint v_row = threadgroup_position_in_grid.y * 16 + sg * 4 + row_in_sg;
+    const uint bh = threadgroup_position_in_grid.z;
+
+    const uint T = q_shape[1];
+    const uint HV = q_shape[2];
+    const uint B_HV = q_shape[0] * HV;
+    if (bh >= B_HV) return;
+
+    const uint b = bh / HV;
+    const uint h = bh % HV;
+
+    const size_t state_row_off = ((size_t)bh * DV + v_row) * DK;
+    float s[K_PER_LANE];
+    #pragma unroll
+    for (uint c = 0; c < K_CHUNKS; ++c) {
+        const size_t base = state_row_off + c * 32 + rlane * 4;
+        float4 sv = *((const device float4*)(state_in + base));
+        s[c * 4 + 0] = sv.x;
+        s[c * 4 + 1] = sv.y;
+        s[c * 4 + 2] = sv.z;
+        s[c * 4 + 3] = sv.w;
+    }
+
+    threadgroup float4 qk_s[4][32]; // [0]=q, [1..3]=k0..k2 (DK=128)
+    const float q_scale = rsqrt(float(DK));
+    const float eps = 1e-6f;
+
+    for (uint t = 0; t < T; ++t) {
+        const size_t bth = ((size_t)b * T + t) * HV + h;
+        if (HAS_MASK && !mask[(size_t)b * T + t]) {
+            if (rlane == 0) {
+                y[bth * DV + v_row] = T_IO(0.0f);
+            }
+            continue;
+        }
+
+        {
+            const device vec<T_IO, 4>* src4 = (sg == 0)
+                ? (const device vec<T_IO, 4>*)(q + bth * DK)
+                : (const device vec<T_IO, 4>*)(k + (bth * H_STEPS + (sg - 1)) * DK);
+            float4 v4 = float4(src4[lane]);
+            float sq = simd_sum(dot(v4, v4));
+            float inv = rsqrt(sq + eps);
+            if (sg == 0) inv *= q_scale;
+            qk_s[sg][lane] = v4 * inv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float g_val = g[bth];
+        #pragma unroll
+        for (uint ki = 0; ki < K_PER_LANE; ++ki) {
+            s[ki] *= g_val;
+        }
+
+        #pragma unroll
+        for (uint m = 0; m < H_STEPS; ++m) {
+            const size_t bthm = bth * H_STEPS + m;
+            float kv[K_PER_LANE];
+            float pred = 0.0f;
+            #pragma unroll
+            for (uint c = 0; c < K_CHUNKS; ++c) {
+                float4 k4 = qk_s[m + 1][c * 8 + rlane];
+                kv[c * 4 + 0] = k4.x;
+                kv[c * 4 + 1] = k4.y;
+                kv[c * 4 + 2] = k4.z;
+                kv[c * 4 + 3] = k4.w;
+                pred = fma(s[c * 4 + 0], k4.x, pred);
+                pred = fma(s[c * 4 + 1], k4.y, pred);
+                pred = fma(s[c * 4 + 2], k4.z, pred);
+                pred = fma(s[c * 4 + 3], k4.w, pred);
+            }
+            pred += simd_shuffle_xor(pred, 4);
+            pred += simd_shuffle_xor(pred, 2);
+            pred += simd_shuffle_xor(pred, 1);
+
+            float delta = beta[bthm] * (float(v[bthm * DV + v_row]) - pred);
+            #pragma unroll
+            for (uint ki = 0; ki < K_PER_LANE; ++ki) {
+                s[ki] = fma(delta, kv[ki], s[ki]);
+            }
+        }
+
+        float acc = 0.0f;
+        #pragma unroll
+        for (uint c = 0; c < K_CHUNKS; ++c) {
+            float4 q4 = qk_s[0][c * 8 + rlane];
+            acc = fma(s[c * 4 + 0], q4.x, acc);
+            acc = fma(s[c * 4 + 1], q4.y, acc);
+            acc = fma(s[c * 4 + 2], q4.z, acc);
+            acc = fma(s[c * 4 + 3], q4.w, acc);
+        }
+        acc += simd_shuffle_xor(acc, 4);
+        acc += simd_shuffle_xor(acc, 2);
+        acc += simd_shuffle_xor(acc, 1);
+        if (rlane == 0) {
+            y[bth * DV + v_row] = T_IO(acc);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    #pragma unroll
+    for (uint c = 0; c < K_CHUNKS; ++c) {
+        const size_t base = state_row_off + c * 32 + rlane * 4;
+        *((device float4*)(state_out + base)) = float4(
+            s[c * 4 + 0], s[c * 4 + 1], s[c * 4 + 2], s[c * 4 + 3]
+        );
+    }
+    """
+    return mx.fast.metal_kernel(
+        name="ml5_gdp_prefill16_smem",
+        input_names=["q", "k", "v", "g", "beta", "state_in", "mask"],
+        output_names=["y", "state_out"],
         source=src,
         header=_METAL_COMMON_HEADER,
     )
@@ -1586,9 +1735,6 @@ class MistralGDPAttention(nn.Module):
         k = k_raw.reshape(B, T, H, R, Dk)
         v = v_raw.reshape(B, T, H, R, Dv)
 
-        # L2-normalize q and k (eps=1e-6) and fold Dk**-0.5 scale into q.
-        q, k = normalize_qk(q, k, inv_scale=Dk**-0.5, eps=1e-6)
-
         # Compute decay and beta strictly in FP32 (BF16 snaps beta > 0.998 to 1.0).
         log_decay = -mx.exp(self.A_log.astype(mx.float32)) * nn.softplus(
             decay_logits.astype(mx.float32) + self.dt_bias.astype(mx.float32)
@@ -1600,42 +1746,91 @@ class MistralGDPAttention(nn.Module):
             B, T, H, R
         )  # [B, T, H, R], float32
 
-        # Expand each token into R consecutive GDN steps:
-        # - decay applies on step 0 only (steps 1..R-1 have factor 1.0 = exp(0))
-        # - query readout occurs on step R-1 only (steps 0..R-2 have q = 0)
-        if R > 1:
-            q_zeros = mx.zeros((B, T, R - 1, H, Dk), dtype=q.dtype)
-            q_exp = mx.concatenate([q_zeros, q[:, :, None, :, :]], axis=2).reshape(
-                B, T * R, H, Dk
-            )
-            k_exp = k.swapaxes(2, 3).reshape(B, T * R, H, Dk)
-            v_exp = v.swapaxes(2, 3).reshape(B, T * R, H, Dv)
-            g_ones = mx.ones((B, T, R - 1, H), dtype=mx.float32)
-            g_exp = mx.concatenate([g_tok[:, :, None, :], g_ones], axis=2).reshape(
-                B, T * R, H
-            )
-            beta_exp = beta_tok.swapaxes(2, 3).reshape(B, T * R, H)
-            mask_exp = mx.repeat(mask, R, axis=1) if mask is not None else None
-        else:
-            q_exp = q
-            k_exp = k.reshape(B, T, H, Dk)
-            v_exp = v.reshape(B, T, H, Dv)
-            g_exp = g_tok
-            beta_exp = beta_tok.reshape(B, T, H)
-            mask_exp = mask
-
         state = (
             cache[1]
             if (cache is not None and cache[1] is not None)
             else mx.zeros((B, H, Dv, Dk), dtype=mx.float32)
         )
-        y_exp, state = self._run_delta_steps(
-            q_exp, k_exp, v_exp, g_exp, beta_exp, state, mask_exp
-        )
-        if R > 1:
-            out = y_exp.reshape(B, T, R, H, Dv)[:, :, -1, :, :]
+
+        # Short prefill / MTP verify windows (T <= 128) or masked batched prefill:
+        # run 16-row smem-staged 8-lane register-resident Metal kernel directly
+        # (zero 3x expansion, fused L2-norm, native mask handling).
+        # For longer unmasked prefill (T > 128), 3x-expanded gated_delta_pipelined
+        # wins by ~1.35x via 12-token software pipelining.
+        if (
+            Dk == 128
+            and Dv == 64
+            and R == 3
+            and (T <= _GDP_SMEM16_MAX_STEPS or mask is not None)
+            and mx.default_device() == mx.gpu
+            and mx.metal.is_available()
+            and q.dtype in (mx.bfloat16, mx.float16, mx.float32)
+        ):
+            mask_in = (
+                mx.contiguous(mask.astype(mx.bool_))
+                if mask is not None
+                else mx.ones((1, 1), dtype=mx.bool_)
+            )
+            kern16 = _get_gdp_prefill16_kernel()
+            out, state = kern16(
+                inputs=[
+                    mx.contiguous(q),
+                    mx.contiguous(k),
+                    mx.contiguous(v),
+                    mx.contiguous(g_tok),
+                    mx.contiguous(beta_tok),
+                    mx.contiguous(state.astype(mx.float32)),
+                    mask_in,
+                ],
+                template=[
+                    ("T_IO", q.dtype),
+                    ("DV", Dv),
+                    ("DK", Dk),
+                    ("H_STEPS", R),
+                    ("K_PER_LANE", Dk // 8),
+                    ("K_CHUNKS", Dk // 32),
+                    ("HAS_MASK", mask is not None),
+                ],
+                grid=(128, Dv // 16, B * H),
+                threadgroup=(128, 1, 1),
+                output_shapes=[(B, T, H, Dv), (B, H, Dv, Dk)],
+                output_dtypes=[q.dtype, mx.float32],
+            )
         else:
-            out = y_exp
+            # L2-normalize q and k (eps=1e-6) and fold Dk**-0.5 scale into q.
+            q, k = normalize_qk(q, k, inv_scale=Dk**-0.5, eps=1e-6)
+
+            # Expand each token into R consecutive GDN steps:
+            # - decay applies on step 0 only (steps 1..R-1 have factor 1.0 = exp(0))
+            # - query readout occurs on step R-1 only (steps 0..R-2 have q = 0)
+            if R > 1:
+                q_zeros = mx.zeros((B, T, R - 1, H, Dk), dtype=q.dtype)
+                q_exp = mx.concatenate([q_zeros, q[:, :, None, :, :]], axis=2).reshape(
+                    B, T * R, H, Dk
+                )
+                k_exp = k.swapaxes(2, 3).reshape(B, T * R, H, Dk)
+                v_exp = v.swapaxes(2, 3).reshape(B, T * R, H, Dv)
+                g_ones = mx.ones((B, T, R - 1, H), dtype=mx.float32)
+                g_exp = mx.concatenate([g_tok[:, :, None, :], g_ones], axis=2).reshape(
+                    B, T * R, H
+                )
+                beta_exp = beta_tok.swapaxes(2, 3).reshape(B, T * R, H)
+                mask_exp = mx.repeat(mask, R, axis=1) if mask is not None else None
+            else:
+                q_exp = q
+                k_exp = k.reshape(B, T, H, Dk)
+                v_exp = v.reshape(B, T, H, Dv)
+                g_exp = g_tok
+                beta_exp = beta_tok.reshape(B, T, H)
+                mask_exp = mask
+
+            y_exp, state = self._run_delta_steps(
+                q_exp, k_exp, v_exp, g_exp, beta_exp, state, mask_exp
+            )
+            if R > 1:
+                out = y_exp.reshape(B, T, R, H, Dv)[:, :, -1, :, :]
+            else:
+                out = y_exp
 
         if cache is not None:
             cache[1] = state
@@ -1672,6 +1867,8 @@ class MistralLarge5Indexer(nn.Module):
         x_q: mx.array,
         ik_cached: mx.array,
         bool_mask: Optional[mx.array],
+        *,
+        q_offset: Optional[int] = None,
     ) -> mx.array:
         """Select top-`topk` key positions per query token.
 
@@ -1679,41 +1876,86 @@ class MistralLarge5Indexer(nn.Module):
             x_q: `[B, L_q, D]` normed hidden states for the query tokens.
             ik_cached: `[B, 1, S, head_dim]` cached indexer keys.
             bool_mask: optional boolean mask broadcastable to `[B, 1, L_q, S]`
-                (True = visible, False = masked out).
+                (True = visible, False = masked out). Pass `None` with `q_offset`
+                for pure causal masking (enables M5 NAX tensor-unit scoring!).
+            q_offset: starting absolute key position for query row 0 (used when
+                `bool_mask is None` for causal masking).
         Returns:
             `topk_indices`: `[B, 1, L_q, topk]` int32/uint32 indices along `S`.
         """
         B, L_q, _ = x_q.shape
-        iq = self.wq_b(self.q_input_norm(x_q)).reshape(
+        S = ik_cached.shape[2]
+        iq_raw = self.wq_b(self.q_input_norm(x_q)).reshape(
             B, L_q, self.n_heads, self.head_dim
         )
-        iq = iq.transpose(0, 2, 1, 3)  # [B, H_idx, L_q, D_idx]
-        iw = self.weights_proj(x_q).astype(mx.float32) * self.weights_scale
-        iw = iw.transpose(0, 2, 1)[..., None]  # [B, H_idx, L_q, 1]
+        iw_raw = self.weights_proj(x_q).astype(mx.float32) * self.weights_scale
 
-        # ReLU(q . k^T) weighted by iw, summed across indexer heads in FP32.
-        scores = _indexer_score_compiled(
-            iq, ik_cached.swapaxes(-1, -2), iw
-        )  # [B, 1, L_q, S]
-        if (
+        use_native_topk = (
             _sparse_index_fast is not None
             and mx.default_device() == mx.gpu
             and mx.metal.is_available()
             and x_q.dtype in (mx.float16, mx.bfloat16)
             and self.topk in _DSA_NATIVE_TOPKS
-            and ik_cached.shape[2] >= self.topk
+            and S >= self.topk
             and _sparse_index_fast.has_symbol("dsa_topk_indices")
+        )
+
+        # Fast M5 NAX tensor-unit indexer scoring (B=1, pure causal, L_q >= 8, head_dim=128, bf16):
+        # computes ReLU(q.k^T) * w summed across heads with causal mask folded into epilogue!
+        if (
+            B == 1
+            and bool_mask is None
+            and q_offset is not None
+            and L_q >= _NAX_INDEXER_MIN_ROWS
+            and self.head_dim == 128
+            and iq_raw.dtype == mx.bfloat16
+            and ik_cached.dtype == mx.bfloat16
+            and mx.default_device() == mx.gpu
+            and mx.metal.is_available()
+            and _indexer_scores_nax is not None
+            and _nax_indexer_available is not None
+            and _nax_indexer_available()
         ):
+            nax_scores = _indexer_scores_nax(
+                mx.contiguous(iq_raw[0]),
+                mx.contiguous(ik_cached[0, 0]),
+                mx.contiguous(iw_raw[0].astype(mx.bfloat16)),
+                int(q_offset),
+                S,
+                1,
+            )
+            if nax_scores is not None:
+                scores_4d = nax_scores[None, None, :, :]
+                if use_native_topk:
+                    return _sparse_index_fast.dsa_topk_indices(scores_4d, self.topk)
+                return mx.argpartition(
+                    scores_4d.astype(mx.float32), kth=-self.topk, axis=-1
+                )[..., -self.topk :]
+
+        iq = iq_raw.transpose(0, 2, 1, 3)  # [B, H_idx, L_q, D_idx]
+        iw = iw_raw.transpose(0, 2, 1)[..., None]  # [B, H_idx, L_q, 1]
+
+        # ReLU(q . k^T) weighted by iw, summed across indexer heads in FP32.
+        scores = _indexer_score_compiled(
+            iq, ik_cached.swapaxes(-1, -2), iw
+        )  # [B, 1, L_q, S]
+        eff_mask = bool_mask
+        if eff_mask is None and q_offset is not None and L_q > 1:
+            q_pos = mx.arange(q_offset, q_offset + L_q, dtype=mx.int32)[None, None, :, None]
+            k_pos = mx.arange(S, dtype=mx.int32)[None, None, None, :]
+            eff_mask = k_pos <= q_pos
+
+        if use_native_topk:
             scores_16 = scores.astype(x_q.dtype)
-            if bool_mask is not None:
+            if eff_mask is not None:
                 scores_16 = mx.where(
-                    bool_mask,
+                    eff_mask,
                     scores_16,
                     mx.array(mx.finfo(x_q.dtype).min, dtype=x_q.dtype),
                 )
             return _sparse_index_fast.dsa_topk_indices(scores_16, self.topk)
-        if bool_mask is not None:
-            scores = mx.where(bool_mask, scores, mx.array(-float("inf"), mx.float32))
+        if eff_mask is not None:
+            scores = mx.where(eff_mask, scores, mx.array(-float("inf"), mx.float32))
         return mx.argpartition(scores, kth=-self.topk, axis=-1)[..., -self.topk :]
 
 
@@ -1793,6 +2035,28 @@ class MistralSparseMQAAttention(nn.Module):
                     ik,
                 )
 
+            qpayload4 = _fuse_quant_linears_zero_copy(
+                self,
+                "_fused_qkv_ik_quant",
+                (self.wq, self.wk, self.wv, self.indexer.wk),
+            )
+            if qpayload4 is not None:
+                fw, fs, fb, gs, bits, mode = qpayload4
+                proj = mx.quantized_matmul(
+                    x, fw, scales=fs, biases=fb, transpose=True, group_size=gs, bits=bits, mode=mode
+                )
+                q = proj[..., :q_dim]
+                k = proj[..., q_dim : q_dim + kv_dim]
+                v = proj[..., q_dim + kv_dim : q_dim + 2 * kv_dim]
+                ik_raw = proj[..., q_dim + 2 * kv_dim :]
+                ik = self.indexer.k_norm(ik_raw).reshape(B, 1, L, self.indexer.head_dim)
+                return (
+                    q.reshape(B, L, self.num_heads, self.head_dim).transpose(0, 2, 1, 3),
+                    k.reshape(B, L, self.num_kv_heads, self.head_dim).transpose(0, 2, 1, 3),
+                    v.reshape(B, L, self.num_kv_heads, self.head_dim).transpose(0, 2, 1, 3),
+                    ik,
+                )
+
         fused3 = _fuse_plain_linears_zero_copy(
             self, "_fused_qkv_plain", (self.wq, self.wk, self.wv)
         )
@@ -1826,12 +2090,108 @@ class MistralSparseMQAAttention(nn.Module):
             ik,
         )
 
+    def _sparse_mqa_prefill(
+        self,
+        q: mx.array,
+        k: mx.array,
+        v: mx.array,
+        topk_idx: mx.array,
+        offset: int,
+        bool_mask: Optional[mx.array],
+        *,
+        force_gather: bool = False,
+    ) -> mx.array:
+        """Hybrid sparse MQA prefill (S > topk).
+
+        - For S > topk * 16 (~32k+ context) on MQA (`num_kv_heads == 1`): uses
+          O(L * topk) gather-based 16-row micro-chunked attention (bounded memory).
+        - For S <= topk * 16 (2k..32k): uses Flash SDPA with chunked boolean mask,
+          avoiding multi-GB K/V gather copies (~2.5x faster on M5 Max at 4k..16k).
+        """
+        B, _, L, _ = q.shape
+        S = k.shape[2]
+        topk = topk_idx.shape[-1]
+        neg_inf = mx.array(-float("inf"), dtype=mx.float32)
+
+        if self.num_kv_heads == 1 and (force_gather or S > topk * _DSA_GATHER_MIN_RATIO):
+            k_flat = k[:, 0]  # [B, S, D]
+            v_flat = v[:, 0]  # [B, S, D]
+            b_idx = mx.arange(B, dtype=mx.int32)[:, None, None] if B > 1 else None
+            outs: List[mx.array] = []
+            for start in range(0, L, _DSA_SPARSE_MICRO_CHUNK):
+                end = min(start + _DSA_SPARSE_MICRO_CHUNK, L)
+                q_c = q[:, :, start:end, :].transpose(0, 2, 1, 3)  # [B, cL, H, D]
+                idx_c = topk_idx[:, 0, start:end, :].astype(mx.int32)  # [B, cL, topk]
+                q_pos = mx.arange(offset + start, offset + end, dtype=mx.int32)[
+                    None, :, None
+                ]
+                val_c = idx_c <= q_pos
+                if bool_mask is not None:
+                    m_sel = mx.take_along_axis(
+                        bool_mask[:, 0, start:end, :], idx_c, axis=-1
+                    )
+                    val_c = val_c & m_sel
+
+                if b_idx is None:
+                    k_sel = k_flat[0][idx_c]  # [1, cL, topk, D]
+                    v_sel = v_flat[0][idx_c]
+                else:
+                    k_sel = k_flat[b_idx, idx_c]  # [B, cL, topk, D]
+                    v_sel = v_flat[b_idx, idx_c]
+
+                scores = (
+                    mx.matmul(q_c, k_sel.swapaxes(-1, -2)).astype(mx.float32)
+                    * self.scale
+                )
+                scores = mx.where(val_c[:, :, None, :], scores, neg_inf)
+                probs = mx.softmax(scores, axis=-1).astype(v_sel.dtype)
+                if bool_mask is not None:
+                    has_any = mx.any(val_c, axis=-1, keepdims=True)
+                    probs = mx.where(
+                        has_any[:, :, None, :], probs, mx.array(0, dtype=probs.dtype)
+                    )
+                out_c = mx.matmul(probs, v_sel).transpose(0, 2, 1, 3)  # [B, H, cL, D]
+                outs.append(out_c)
+            return outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=2)
+
+        # Flash SDPA over chunked sparse boolean mask (fastest for S <= topk * 16).
+        chunks: List[mx.array] = []
+        for start in range(0, L, _DSA_PREFILL_QUERY_CHUNK):
+            end = min(start + _DSA_PREFILL_QUERY_CHUNK, L)
+            cL = end - start
+            c_idx = topk_idx[:, :, start:end, :]
+            selected = mx.put_along_axis(
+                mx.zeros((B, 1, cL, S), dtype=mx.bool_),
+                c_idx,
+                mx.array(True),
+                axis=-1,
+            )
+            c_mask = bool_mask[..., start:end, :] if bool_mask is not None else None
+            if c_mask is None:
+                q_pos = mx.arange(offset + start, offset + end, dtype=mx.int32)[
+                    None, None, :, None
+                ]
+                k_pos = mx.arange(S, dtype=mx.int32)[None, None, None, :]
+                c_mask = k_pos <= q_pos
+            chunks.append(
+                mx.fast.scaled_dot_product_attention(
+                    q[:, :, start:end, :],
+                    k,
+                    v,
+                    scale=self.scale,
+                    mask=selected & c_mask,
+                )
+            )
+        return chunks[0] if len(chunks) == 1 else mx.concatenate(chunks, axis=2)
+
     def __call__(
         self,
         x: mx.array,
         mask: Any = None,
         cache: Optional[Any] = None,
-    ) -> mx.array:
+        shared_topk_idx: Optional[mx.array] = None,
+        return_topk: bool = False,
+    ) -> Any:
         B, L, _ = x.shape
 
         q, k, v, ik = self._project_qkv_ik(x)
@@ -1846,14 +2206,43 @@ class MistralSparseMQAAttention(nn.Module):
                 k = mx.depends(k, ik)
 
         S = k.shape[2]
-        if not self.use_sparse or self.indexer is None or ik is None or S <= self.topk:
+        computed_topk: Optional[mx.array] = shared_topk_idx
+
+        can_sparse = (
+            self.use_sparse
+            and S > self.topk
+            and (
+                (self.indexer is not None and ik is not None)
+                or (self.indexer is None and shared_topk_idx is not None)
+            )
+        )
+
+        if not can_sparse:
             output = mx.fast.scaled_dot_product_attention(
                 q, k, v, scale=self.scale, mask=mask
             )
+            if self.indexer is not None:
+                computed_topk = None
         else:
-            bool_mask = self._to_bool_mask(mask, L, S, cache)
+            has_left_pad = (
+                cache is not None
+                and getattr(cache, "left_padding", None) is not None
+            )
+            pure_causal = (
+                not isinstance(mask, mx.array) and not has_left_pad
+            )
+            bool_mask = None if pure_causal else self._to_bool_mask(mask, L, S, cache)
+
             if L == 1:
-                topk_idx = mx.stop_gradient(self.indexer.select_topk(x, ik, bool_mask))
+                if self.indexer is not None:
+                    assert ik is not None
+                    topk_idx = mx.stop_gradient(
+                        self.indexer.select_topk(x, ik, bool_mask)
+                    )
+                    computed_topk = topk_idx
+                else:
+                    assert shared_topk_idx is not None
+                    topk_idx = shared_topk_idx
                 idx = topk_idx[:, :, 0, :, None]  # [B, 1, topk, 1]
                 k_sel = mx.take_along_axis(
                     k,
@@ -1874,36 +2263,53 @@ class MistralSparseMQAAttention(nn.Module):
                     q, k_sel, v_sel, scale=self.scale, mask=sel_mask
                 )
             else:
-                chunks: List[mx.array] = []
-                for start in range(0, L, _DSA_PREFILL_QUERY_CHUNK):
-                    end = min(start + _DSA_PREFILL_QUERY_CHUNK, L)
-                    cL = end - start
-                    c_mask = (
-                        bool_mask[..., start:end, :] if bool_mask is not None else None
+                offset = S - L
+                if self.indexer is not None:
+                    assert ik is not None
+                    step = (
+                        min(_nax_max_rows_per_call(S), 1024)
+                        if _nax_max_rows_per_call is not None
+                        else _DSA_PREFILL_QUERY_CHUNK
                     )
-                    topk_idx = mx.stop_gradient(
-                        self.indexer.select_topk(x[:, start:end, :], ik, c_mask)
-                    )
-                    selected = mx.put_along_axis(
-                        mx.zeros((B, 1, cL, S), dtype=mx.bool_),
-                        topk_idx,
-                        mx.array(True),
-                        axis=-1,
-                    )
-                    eff_mask = (selected & c_mask) if c_mask is not None else selected
-                    chunks.append(
-                        mx.fast.scaled_dot_product_attention(
-                            q[:, :, start:end, :],
-                            k,
-                            v,
-                            scale=self.scale,
-                            mask=eff_mask,
+                    picks: List[mx.array] = []
+                    for start in range(0, L, step):
+                        end = min(start + step, L)
+                        c_mask = (
+                            bool_mask[..., start:end, :]
+                            if bool_mask is not None
+                            else None
                         )
+                        picks.append(
+                            mx.stop_gradient(
+                                self.indexer.select_topk(
+                                    x[:, start:end, :],
+                                    ik,
+                                    c_mask,
+                                    q_offset=offset + start,
+                                )
+                            )
+                        )
+                        if end < L:
+                            mx.eval(picks[-1])
+                    topk_idx = (
+                        picks[0]
+                        if len(picks) == 1
+                        else mx.concatenate(picks, axis=2)
                     )
-                output = chunks[0] if len(chunks) == 1 else mx.concatenate(chunks, axis=2)
+                    computed_topk = topk_idx
+                else:
+                    assert shared_topk_idx is not None
+                    topk_idx = shared_topk_idx
+
+                output = self._sparse_mqa_prefill(
+                    q, k, v, topk_idx, offset=offset, bool_mask=bool_mask
+                )
 
         output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
-        return self.o_proj(output)
+        out = self.o_proj(output)
+        if return_topk:
+            return out, computed_topk
+        return out
 
 
 class MistralLarge5DecoderLayer(nn.Module):
@@ -1960,7 +2366,9 @@ class MistralLarge5DecoderLayer(nn.Module):
         streams: mx.array,
         mask: Any = None,
         cache: Optional[Any] = None,
-    ) -> mx.array:
+        shared_topk_idx: Optional[mx.array] = None,
+        return_topk: bool = False,
+    ) -> Any:
         # 1. Pre-mixer reads (shortcut MoE reads BEFORE the mixer writes!)
         if self.is_moe:
             mixer_in, shortcut_in = _wide_residual_read_pair_normed(
@@ -1977,7 +2385,17 @@ class MistralLarge5DecoderLayer(nn.Module):
             shortcut_in = None
 
         # 2. Mixer forward + wide-residual write (+ fused FFN read_normed when present)
-        mixer_out = self.self_attn(mixer_in, mask=mask, cache=cache)
+        if self.is_linear:
+            mixer_out = self.self_attn(mixer_in, mask=mask, cache=cache)
+            next_topk = shared_topk_idx
+        else:
+            mixer_out, next_topk = self.self_attn(
+                mixer_in,
+                mask=mask,
+                cache=cache,
+                shared_topk_idx=shared_topk_idx,
+                return_topk=True,
+            )
         if self.has_ffn:
             streams, ffn_in = self.attention_wide_residual.write_and_read_normed(
                 streams,
@@ -1993,6 +2411,8 @@ class MistralLarge5DecoderLayer(nn.Module):
         else:
             streams = self.attention_wide_residual.write(streams, mixer_out)
 
+        if return_topk:
+            return streams, next_topk
         return streams
 
 
@@ -2047,9 +2467,16 @@ class MistralLarge5Model(nn.Module):
             else None
         )
 
+        shared_topk: Optional[mx.array] = None
         for layer, c in zip(self.layers, cache):
             mask = ssm_mask if layer.is_linear else fa_mask
-            streams = layer(streams, mask=mask, cache=c)
+            streams, shared_topk = layer(
+                streams,
+                mask=mask,
+                cache=c,
+                shared_topk_idx=shared_topk,
+                return_topk=True,
+            )
 
         return self.wide_residual_readout.read_normed(streams, self.norm)
 
@@ -2110,9 +2537,12 @@ class Model(nn.Module):
     def project_logits(self, hidden: mx.array) -> mx.array:
         """Project final hidden states to vocab logits, using fused BF16->FP32 GEMV when enabled."""
         if self.args.tie_word_embeddings:
-            if self.args.unemb_logits_in_fp32:
+            if self.args.unemb_logits_in_fp32 and not isinstance(
+                self.model.embed_tokens, nn.QuantizedEmbedding
+            ):
                 return bf16_fp32_linear(hidden, self.model.embed_tokens.weight)
-            return self.model.embed_tokens.as_linear(hidden)
+            logits = self.model.embed_tokens.as_linear(hidden)
+            return logits.astype(mx.float32) if self.args.unemb_logits_in_fp32 else logits
 
         if self.args.unemb_logits_in_fp32 and _is_plain_linear(self.lm_head):
             return bf16_fp32_linear(hidden, self.lm_head.weight)

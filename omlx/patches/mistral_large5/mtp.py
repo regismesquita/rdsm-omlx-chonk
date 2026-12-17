@@ -347,12 +347,15 @@ def _project_logits(model: Any, hidden: mx.array) -> mx.array:
 
     args = model.args
     if args.tie_word_embeddings:
+        embed = model.model.embed_tokens
         if args.unemb_logits_in_fp32:
-            return mx.matmul(
-                hidden.astype(mx.float32),
-                model.model.embed_tokens.weight.astype(mx.float32).T,
-            )
-        return model.model.embed_tokens.as_linear(hidden)
+            if not isinstance(embed, nn.QuantizedEmbedding):
+                return mx.matmul(
+                    hidden.astype(mx.float32),
+                    embed.weight.astype(mx.float32).T,
+                )
+            return embed.as_linear(hidden).astype(mx.float32)
+        return embed.as_linear(hidden)
 
     lm_head = model.lm_head
     if (
